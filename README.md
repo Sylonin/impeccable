@@ -110,10 +110,11 @@ hand. Set `FORK_REPO=<owner>/<name>`. With `DRY_RUN=1`, every write to GitHub
 is printed instead of run.
 
 1. **plan** reads the stable and the beta version from
-   `https://impeccable.style/api/version`. It skips a version that has a
-   release for the current patch set. It also skips a version with an open
-   failure issue (see below). A new patch set gets a new build of the same
-   version, as `<n>` plus 1.
+   `https://impeccable.style/api/version`. It skips a version older than the
+   one the patches were made on, which the `base-commit:` line of the first
+   patch names. It skips a version that has a release for the current patch
+   set. It also skips a version with an open failure issue (see below). A new
+   patch set gets a new build of the same version, as `<n>` plus 1.
 2. **apply** clones upstream, checks out `cli-v<V>` and runs `git am --3way`
    with the patches.
 3. **build** builds the engine for `x86_64-unknown-linux-musl` and checks that
@@ -161,12 +162,15 @@ Do this when a new upstream version breaks a patch.
    Fold the new golden into the commit of that patch.
 5. Replace the files in `patches/` of this repository:
    ```
-   git format-patch --full-index -o <this repo>/patches cli-v<V>..patched/<V>
+   git format-patch --full-index --base=cli-v<V> -o <this repo>/patches cli-v<V>..patched/<V>
    ```
    Keep `--full-index`. With full object ids, `git am --3way` can fetch the old
    files from upstream's blobless clone when a patch needs a three-way merge.
-   Delete the old files first. Keep the `Upstream-issue:` line at the end of
-   each commit message, so that it stays in the patch.
+   Keep `--base`. It writes a `base-commit:` line into the first patch, and
+   the workflow builds only that version and later ones, because a golden that
+   a patch records again fits the version it was recorded on. Delete the old
+   files first. Keep the `Upstream-issue:` line at the end of each commit
+   message, so that it stays in the patch.
 6. Commit and push to `patches`. The push starts a build.
 
 When upstream takes a patch, drop it from `patches/`.

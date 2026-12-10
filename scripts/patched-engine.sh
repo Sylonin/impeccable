@@ -67,6 +67,24 @@ patch_set_id() {
   cat "${PATCHES[@]}" | git patch-id --stable | cut -d' ' -f1 | sha256sum | cut -c1-12
 }
 
+# The upstream version the patches were made on. `git format-patch --base`
+# writes its commit into the first patch as a base-commit line.
+patch_base_version() {
+  patch_files
+  local base tags v
+  base="$(sed -n 's/^base-commit: \([0-9a-f]\{40\}\)$/\1/p' "${PATCHES[0]}" | head -n1)"
+  [[ -n $base ]] || die "${PATCHES[0]##*/} has no base-commit line; make the patches with git format-patch --base"
+  tags="$(git ls-remote --tags "$UPSTREAM_URL" 'refs/tags/cli-v*')" || die "cannot list the tags of $UPSTREAM_URL"
+  v="$(awk -v base="$base" '$1 == base { v = $2; sub(/^refs\/tags\/cli-v/, "", v); sub(/\^\{\}$/, "", v); print v; exit }' <<<"$tags")"
+  [[ -n $v ]] || die "no upstream tag cli-v* points at the base commit $base"
+  printf '%s\n' "$v"
+}
+
+# Succeeds when version $1 sorts before version $2.
+version_older() {
+  [[ $1 != "$2" && "$(printf '%s\n%s\n' "$1" "$2" | sort -V | head -n1)" == "$1" ]]
+}
+
 upstream_has_tag() {
   git ls-remote --exit-code --tags "$UPSTREAM_URL" "refs/tags/cli-v$1" >/dev/null 2>&1
 }
@@ -112,8 +130,10 @@ cmd_plan() {
     esac
   done
   repo
-  local id targets=() explicit=0
+  local id base targets=() explicit=0
   id="$(patch_set_id)"
+  base="$(patch_base_version)"
+  log "patch set $id, made on cli-v$base"
   if [[ -n $version ]]; then
     targets=("$version")
     explicit=1
@@ -133,6 +153,11 @@ cmd_plan() {
   local matrix="[]" v tag sid n max built
   for v in "${targets[@]}"; do
     valid_version "$v"
+    if version_older "$v" "$base"; then
+      [[ $explicit == 0 ]] || die "cli-v$v is older than cli-v$base, the version the patches were made on"
+      log "skip $v: older than cli-v$base, the version the patches were made on"
+      continue
+    fi
     if ! upstream_has_tag "$v"; then
       [[ $explicit == 0 ]] || die "upstream has no tag cli-v$v"
       log "skip $v: upstream has no tag cli-v$v yet"
