@@ -1,0 +1,1039 @@
+From fe5d91299a22d46bc9b357376da245ab18bc76f0 Mon Sep 17 00:00:00 2001
+From: Syl <syl@sperg.net>
+Date: Mon, 2 Nov 2026 21:42:05 -0500
+Subject: [PATCH 1/3] Feature: webRoot setting so snapshot servers resolve
+ root-absolute URLs under a built site
+
+A built site (`site/dist/index.html`) loads root-absolute URLs such as
+`/_astro/x.js` and `/media/a.webp`. The snapshot servers mapped a request `/x`
+to the project-relative file `x`, so `component-review capture` of a page
+preview and native entry capture could not load a site built into a subfolder.
+
+`.impeccable/config.json` (and `config.local.json`, which wins) takes an
+optional `webRoot`, a project-relative folder with only normal components that
+exists and is reached through no symlink. With it set, both snapshot servers
+(`capture_snapshot` and `html_snapshot`) answer `GET /p` with the project file
+`<webRoot>/p`, the entry URL is the entry's path relative to the web root, an
+entry outside it is an error, and `static_inventory` walks only that folder.
+Manifests, receipts, `servedToPage`, pinned files and `captureInputs` stay
+project-relative, so verification is unchanged; the spec and comp stay bound
+and are never served, even when one lies inside the web root. The snapshot file
+and byte limits are unchanged. Unset, behaviour is as before.
+
+Upstream-issue: https://github.com/pbakaus/impeccable/issues/1938
+---
+ crates/browser/src/html_snapshot.rs           |  35 ++++-
+ crates/browser/tests/html_snapshot.rs         | 120 +++++++++++++++
+ crates/cli/examples/capture_snapshot.rs       |   1 +
+ .../cli/examples/capture_snapshot_viewport.rs |   1 +
+ crates/cli/src/capture_snapshot.rs            |  80 +++++++++-
+ crates/cli/src/component_capture.rs           |  58 +++++---
+ crates/cli/src/entry_capture.rs               |  20 ++-
+ crates/cli/src/router.rs                      |   9 +-
+ crates/cli/tests/capture_snapshot.rs          | 137 +++++++++++++++++-
+ crates/cli/tests/component_capture.rs         |  34 +++++
+ crates/cli/tests/entry_capture.rs             |  62 +++++++-
+ crates/context/src/staleness.rs               |   4 +-
+ docs/CLI-CONTRACT.md                          |   3 +-
+ 13 files changed, 519 insertions(+), 45 deletions(-)
+
+diff --git a/crates/browser/src/html_snapshot.rs b/crates/browser/src/html_snapshot.rs
+index bc37cb1495f24c5cdc57137b680584e482056d29..f18d773f2b494eb8d34d2c1778fd90dff4bdac69 100644
+--- a/crates/browser/src/html_snapshot.rs
++++ b/crates/browser/src/html_snapshot.rs
+@@ -31,10 +31,14 @@ pub struct SnapshotSelection {
+     pub served: Vec<String>,
+     /// Spec, reference and other gate inputs. Hashed but never served unless also in served.
+     pub bound: Vec<String>,
++    /// Project-relative folder that root-absolute URLs resolve under (`/x` is `<web_root>/x`).
++    /// The entry must lie inside it.
++    pub web_root: Option<String>,
+ }
+ pub struct HtmlSnapshot {
+     root: Option<PathBuf>,
+     entry: String,
++    web_root: Option<String>,
+     served: BTreeSet<String>,
+     files: BTreeMap<String, Vec<u8>>,
+     manifest: Value,
+@@ -43,8 +47,13 @@ pub struct HtmlSnapshot {
+ impl HtmlSnapshot {
+     /// Reuse a caller-owned immutable snapshot. The caller must retain and verify
+     /// the source binding before committing evidence; this constructor performs no disk reads.
+-    pub fn from_pinned(entry: String, files: BTreeMap<String, Vec<u8>>) -> Result<Self, String> {
++    pub fn from_pinned(
++        entry: String,
++        files: BTreeMap<String, Vec<u8>>,
++        web_root: Option<&str>,
++    ) -> Result<Self, String> {
+         valid_relative(&entry)?;
++        entry_web_path(web_root, &entry)?;
+         if !matches!(
+             Path::new(&entry).extension().and_then(|s| s.to_str()),
+             Some("html" | "htm")
+@@ -67,6 +76,7 @@ impl HtmlSnapshot {
+         Ok(Self {
+             root: None,
+             entry,
++            web_root: web_root.map(str::to_string),
+             served: files.keys().cloned().collect(),
+             files,
+             manifest,
+@@ -80,6 +90,7 @@ impl HtmlSnapshot {
+             return Err("snapshot root is not a directory".into());
+         }
+         valid_relative(&selection.entry)?;
++        entry_web_path(selection.web_root.as_deref(), &selection.entry)?;
+         if !matches!(
+             Path::new(&selection.entry)
+                 .extension()
+@@ -120,6 +131,7 @@ impl HtmlSnapshot {
+         let snapshot = Self {
+             root: Some(root),
+             entry: selection.entry,
++            web_root: selection.web_root,
+             served,
+             files,
+             manifest,
+@@ -173,6 +185,7 @@ impl HtmlSnapshot {
+         }
+         let name = String::from_utf8(bytes).ok()?;
+         valid_relative(&name).ok()?;
++        let name = project_path(self.web_root.as_deref(), &name);
+         self.served.contains(&name).then_some(name)
+     }
+     pub fn serve(self: &Arc<Self>) -> Result<SnapshotServer, String> {
+@@ -212,13 +225,31 @@ impl HtmlSnapshot {
+         });
+         Ok(SnapshotServer {
+             host,
+-            entry: self.entry.clone(),
++            entry: entry_web_path(self.web_root.as_deref(), &self.entry)?,
+             stop,
+             worker: Some(worker),
+             connections,
+         })
+     }
+ }
++/// Where the page's root-absolute URLs resolve: `/x` names the project file
++/// `<web_root>/x`, or `x` with no web root. Manifests and receipts keep project-relative paths.
++fn project_path(web_root: Option<&str>, url_path: &str) -> String {
++    match web_root {
++        Some(root) => format!("{root}/{url_path}"),
++        None => url_path.to_string(),
++    }
++}
++/// The entry's path as the web root serves it; an entry outside the web root is an error.
++fn entry_web_path(web_root: Option<&str>, entry: &str) -> Result<String, String> {
++    let Some(root) = web_root else { return Ok(entry.to_string()) };
++    valid_relative(root)?;
++    entry
++        .strip_prefix(root)
++        .and_then(|rest| rest.strip_prefix('/'))
++        .map(str::to_string)
++        .ok_or_else(|| format!("entry {entry} is outside the web root {root}"))
++}
+ fn valid_relative(name: &str) -> Result<(), String> {
+     if name.is_empty()
+         || name.contains(['\\', '\0', '?', '#', ':'])
+diff --git a/crates/browser/tests/html_snapshot.rs b/crates/browser/tests/html_snapshot.rs
+index 4865145643e9c9868163c553e66330cd6c843ede..50ae6b1723a5e4a805e28c7799672c55cf30acda 100644
+--- a/crates/browser/tests/html_snapshot.rs
++++ b/crates/browser/tests/html_snapshot.rs
+@@ -1,6 +1,7 @@
+ use impeccable_browser::html_snapshot::{HtmlSnapshot, SnapshotSelection};
+ use std::{
+     fs,
++    sync::Arc,
+     path::PathBuf,
+     time::{SystemTime, UNIX_EPOCH},
+ };
+@@ -41,6 +42,7 @@ impl Fixture {
+                 ".impeccable/spec.json".into(),
+                 ".impeccable/comp.png".into(),
+             ],
++            web_root: None,
+         }
+     }
+ }
+@@ -264,3 +266,121 @@ fn snapshot_server_serves_around_idle_and_late_connections_and_closes_them_on_dr
+     assert!(matches!(idle.read(&mut buf), Ok(0) | Err(_)));
+     assert!(closed.elapsed() < Duration::from_secs(4), "dropping the server left a connection open");
+ }
++
++/// A built site under `site/dist` whose page loads root-absolute URLs, with the
++/// approved comp bound from inside the web root and the spec outside it.
++fn web_fixture(f: &Fixture) -> SnapshotSelection {
++    fs::create_dir_all(f.0.join("site/dist/assets")).unwrap();
++    for (name, bytes) in [
++        ("site/dist/index.html", "<img src='/assets/art.png'>"),
++        ("site/dist/assets/art.png", "dist asset"),
++        ("site/dist/comp.png", "comp inside the web root"),
++        ("site/dist/other.html", "other"),
++    ] {
++        fs::write(f.0.join(name), bytes).unwrap();
++    }
++    SnapshotSelection {
++        root: f.0.clone(),
++        entry: "site/dist/index.html".into(),
++        served: vec!["site/dist/index.html".into(), "site/dist/assets/art.png".into()],
++        bound: vec![".impeccable/spec.json".into(), "site/dist/comp.png".into()],
++        web_root: Some("site/dist".into()),
++    }
++}
++
++#[test]
++fn web_root_resolves_root_absolute_urls_and_keeps_project_relative_manifests() {
++    let f = Fixture::new();
++    let s = HtmlSnapshot::freeze(web_fixture(&f)).unwrap();
++    assert_eq!(s.serve_path("/assets/art.png?v=1"), Some("site/dist/assets/art.png".into()));
++    assert_eq!(s.serve_path("/index.html"), Some("site/dist/index.html".into()));
++    for route in ["/site/dist/index.html", "/other.html", "/assets/missing.png", "/", "/../index.html", "/%2e%2e/index.html"] {
++        assert!(s.serve_path(route).is_none(), "{route}");
++    }
++    assert_eq!(s.entry(), "site/dist/index.html");
++    let paths: Vec<_> = s.manifest()["files"].as_array().unwrap().iter().map(|f| f["path"].as_str().unwrap()).collect();
++    assert_eq!(paths, [".impeccable/spec.json", "site/dist/assets/art.png", "site/dist/comp.png", "site/dist/index.html"]);
++    assert!(s.bytes("site/dist/assets/art.png").is_some());
++}
++
++#[test]
++fn web_root_server_answers_under_the_root_and_never_serves_bound_files() {
++    use std::{io::{Read, Write}, net::TcpStream, sync::Arc};
++    let f = Fixture::new();
++    let snapshot = Arc::new(HtmlSnapshot::freeze(web_fixture(&f)).unwrap());
++    let server = snapshot.serve().unwrap();
++    let url = server.entry_url();
++    assert!(url.ends_with("/index.html"), "{url}");
++    let host = url.strip_prefix("http://").unwrap().split('/').next().unwrap();
++    let get = |path: &str| {
++        let mut stream = TcpStream::connect(host).unwrap();
++        stream.set_read_timeout(Some(std::time::Duration::from_secs(5))).unwrap();
++        write!(stream, "GET {path} HTTP/1.1\r\nHost: {host}\r\nConnection: close\r\n\r\n").unwrap();
++        let mut response = Vec::new();
++        stream.read_to_end(&mut response).unwrap();
++        String::from_utf8_lossy(&response).into_owned()
++    };
++    let art = get("/assets/art.png");
++    assert!(art.starts_with("HTTP/1.1 200 OK") && art.ends_with("dist asset"), "{art}");
++    // The comp lies inside the web root and is bound, never served.
++    assert!(get("/comp.png").starts_with("HTTP/1.1 404"));
++    assert!(get("/other.html").starts_with("HTTP/1.1 404"));
++}
++
++#[test]
++fn web_root_refuses_an_entry_outside_it_and_serves_a_wider_root_with_its_path() {
++    let f = Fixture::new();
++    let mut outside = web_fixture(&f);
++    outside.entry = "index.html".into();
++    outside.served.push("index.html".into());
++    let error = HtmlSnapshot::freeze(outside).err().unwrap();
++    assert!(error.contains("outside the web root"), "{error}");
++    let mut sibling = web_fixture(&f);
++    sibling.web_root = Some("site/dist/assets".into());
++    assert!(HtmlSnapshot::freeze(sibling).err().unwrap().contains("outside the web root"));
++    // `site/disk` is a prefix of the entry's folder name but not a parent of it.
++    let mut prefix = web_fixture(&f);
++    prefix.web_root = Some("site/di".into());
++    assert!(HtmlSnapshot::freeze(prefix).is_err());
++    let mut wider = web_fixture(&f);
++    wider.web_root = Some("site".into());
++    let s = Arc::new(HtmlSnapshot::freeze(wider).unwrap());
++    assert!(s.serve().unwrap().entry_url().ends_with("/dist/index.html"));
++    assert_eq!(s.serve_path("/dist/assets/art.png"), Some("site/dist/assets/art.png".into()));
++    for bad in ["../x", "/site", "site/", "site//dist", "site/./dist", "site\\dist"] {
++        let mut selection = web_fixture(&f);
++        selection.web_root = Some(bad.into());
++        assert!(HtmlSnapshot::freeze(selection).is_err(), "{bad}");
++    }
++}
++
++#[test]
++fn unset_web_root_serves_project_relative_paths_as_before() {
++    let f = Fixture::new();
++    let s = Arc::new(HtmlSnapshot::freeze(f.selection()).unwrap());
++    assert_eq!(s.serve_path("/assets/art.png"), Some("assets/art.png".into()));
++    assert!(s.serve_path("/art.png").is_none());
++    assert!(s.serve().unwrap().entry_url().ends_with("/index.html"));
++}
++
++#[test]
++fn pinned_snapshot_resolves_under_the_web_root() {
++    let files = std::collections::BTreeMap::from([
++        ("site/dist/index.html".to_string(), b"<img src='/a.png'>".to_vec()),
++        ("site/dist/a.png".to_string(), b"png".to_vec()),
++        ("site/dist/_astro/x.js".to_string(), b"js".to_vec()),
++    ]);
++    let s = Arc::new(HtmlSnapshot::from_pinned("site/dist/index.html".into(), files.clone(), Some("site/dist")).unwrap());
++    assert_eq!(s.serve_path("/a.png"), Some("site/dist/a.png".into()));
++    assert_eq!(s.serve_path("/_astro/x.js"), Some("site/dist/_astro/x.js".into()));
++    assert!(s.serve_path("/site/dist/a.png").is_none());
++    assert!(s.serve().unwrap().entry_url().ends_with("/index.html"));
++    let paths: Vec<_> = s.manifest()["files"].as_array().unwrap().iter().map(|f| f["path"].as_str().unwrap()).collect();
++    assert_eq!(paths, ["site/dist/_astro/x.js", "site/dist/a.png", "site/dist/index.html"]);
++    let outside = HtmlSnapshot::from_pinned("site/dist/index.html".into(), files.clone(), Some("site/public")).err().unwrap();
++    assert!(outside.contains("outside the web root"), "{outside}");
++    let plain = Arc::new(HtmlSnapshot::from_pinned("site/dist/index.html".into(), files, None).unwrap());
++    assert_eq!(plain.serve_path("/site/dist/a.png"), Some("site/dist/a.png".into()));
++    assert!(plain.serve_path("/a.png").is_none());
++    assert!(plain.serve().unwrap().entry_url().ends_with("/site/dist/index.html"));
++}
+diff --git a/crates/cli/examples/capture_snapshot.rs b/crates/cli/examples/capture_snapshot.rs
+index 180d43cd1acd24f9bb4fa5f6841439e9197f85d2..b28ae41bd3a9e5742fd9fc849b079ad2064b68d9 100644
+--- a/crates/cli/examples/capture_snapshot.rs
++++ b/crates/cli/examples/capture_snapshot.rs
+@@ -18,6 +18,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
+         entry: text("entry")?.into(),
+         served: serde_json::from_value(config["served"].clone())?,
+         bound: serde_json::from_value(config["bound"].clone())?,
++        web_root: None,
+     })?);
+     let regions: Vec<String> = if config["regions"].is_array() {
+         serde_json::from_value(config["regions"].clone())?
+diff --git a/crates/cli/examples/capture_snapshot_viewport.rs b/crates/cli/examples/capture_snapshot_viewport.rs
+index 5c9345a878f55da3d035e5cda3b59b6bc4be68ad..af271eefaf5e6497b97c0ef2af04625a37afd9ed 100644
+--- a/crates/cli/examples/capture_snapshot_viewport.rs
++++ b/crates/cli/examples/capture_snapshot_viewport.rs
+@@ -18,6 +18,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
+         entry: text("entry")?.into(),
+         served: serde_json::from_value(config["served"].clone())?,
+         bound: serde_json::from_value(config["bound"].clone())?,
++        web_root: None,
+     })?);
+     let regions: Vec<String> = if config["regions"].is_array() {
+         serde_json::from_value(config["regions"].clone())?
+diff --git a/crates/cli/src/capture_snapshot.rs b/crates/cli/src/capture_snapshot.rs
+index 0867009f240f2c801d8d618da2b96079ef190919..d2fddbe37a9b70f1502a656f22e062162f3c81fb 100644
+--- a/crates/cli/src/capture_snapshot.rs
++++ b/crates/cli/src/capture_snapshot.rs
+@@ -33,10 +33,14 @@ pub struct SnapshotSelection {
+     pub served: Vec<String>,
+     /// Spec, reference and other gate inputs. Hashed but never served unless also in served.
+     pub bound: Vec<String>,
++    /// Project-relative folder that root-absolute URLs resolve under (`/x` is `<web_root>/x`).
++    /// The entry must lie inside it. Spec and reference stay bound-only wherever they lie.
++    pub web_root: Option<String>,
+ }
+ pub struct HtmlSnapshot {
+     root: PathBuf,
+     entry: String,
++    web_root: Option<String>,
+     served: BTreeSet<String>,
+     files: BTreeMap<String, Vec<u8>>,
+     manifest: Value,
+@@ -61,6 +65,7 @@ impl HtmlSnapshot {
+             return Err("snapshot root is not a directory".into());
+         }
+         valid_relative(&selection.entry)?;
++        entry_web_path(selection.web_root.as_deref(), &selection.entry)?;
+         if !matches!(
+             Path::new(&selection.entry)
+                 .extension()
+@@ -101,6 +106,7 @@ impl HtmlSnapshot {
+         let snapshot = Self {
+             root,
+             entry: selection.entry,
++            web_root: selection.web_root,
+             served,
+             files,
+             manifest,
+@@ -290,7 +296,7 @@ impl HtmlSnapshot {
+     }
+     /// Strict origin-form routes. Decode percent-encoded UTF-8, but never separators.
+     pub fn serve_path(&self, target: &str) -> Option<String> {
+-        decode_target(target).filter(|name| self.served.contains(name))
++        decode_target(target, self.web_root.as_deref()).filter(|name| self.served.contains(name))
+     }
+     pub fn serve(self: &Arc<Self>) -> Result<SnapshotServer, String> {
+         let listener = TcpListener::bind("127.0.0.1:0").map_err(|e| e.to_string())?;
+@@ -321,14 +327,60 @@ impl HtmlSnapshot {
+         });
+         Ok(SnapshotServer {
+             host,
+-            entry: self.entry.clone(),
++            entry: entry_web_path(self.web_root.as_deref(), &self.entry)?,
+             stop,
+             worker: Some(worker),
+             connections,
+         })
+     }
+ }
+-fn decode_target(target: &str) -> Option<String> {
++/// The project's `webRoot` from `.impeccable/config.json`, overridden by
++/// `.impeccable/config.local.json`: the project-relative folder a built site's
++/// root-absolute URLs resolve under (`"site/dist"`). `null` or absence leaves it
++/// unset. It must be a plain relative path to an existing directory with no
++/// symlink on the way; anything else is an error, never a silent fallback to the
++/// project root. An unreadable or unparsable config file is skipped, as for the
++/// other config keys.
++pub fn web_root(project: &Path) -> Result<Option<String>, String> {
++    let mut value = None;
++    for name in ["config.json", "config.local.json"] {
++        let Ok(raw) = fs::read_to_string(project.join(".impeccable").join(name)) else { continue };
++        let Ok(config) = serde_json::from_str::<Value>(&raw) else { continue };
++        match config.get("webRoot") {
++            None => {}
++            Some(Value::Null) => value = None,
++            Some(Value::String(path)) => {
++                valid_relative(path).map_err(|_| {
++                    format!("webRoot in .impeccable/{name} must be a project-relative folder such as \"site/dist\", got {path:?}")
++                })?;
++                value = Some(path.clone());
++            }
++            Some(_) => return Err(format!("webRoot in .impeccable/{name} must be a string")),
++        }
++    }
++    if let Some(path) = &value {
++        web_root_dir(project, path)?;
++    }
++    Ok(value)
++}
++/// The web root's directory under `project`, which must exist and be reached
++/// through no symlink.
++pub fn web_root_dir(project: &Path, web_root: &str) -> Result<PathBuf, String> {
++    valid_relative(web_root)?;
++    let mut dir = project.to_path_buf();
++    for part in web_root.split('/') {
++        dir.push(part);
++        let meta = fs::symlink_metadata(&dir).map_err(|e| format!("webRoot {web_root}: {e}"))?;
++        if meta.file_type().is_symlink() {
++            return Err(format!("webRoot {web_root} goes through a symlink"));
++        }
++        if !meta.is_dir() {
++            return Err(format!("webRoot {web_root} is not a directory"));
++        }
++    }
++    Ok(dir)
++}
++fn decode_target(target: &str, web_root: Option<&str>) -> Option<String> {
+     let raw = target.strip_prefix('/')?.split('?').next()?;
+     let mut bytes = Vec::new();
+     let input = raw.as_bytes();
+@@ -349,7 +401,25 @@ fn decode_target(target: &str) -> Option<String> {
+     }
+     let name = String::from_utf8(bytes).ok()?;
+     valid_relative(&name).ok()?;
+-    Some(name)
++    Some(project_path(web_root, &name))
++}
++/// Where the page's root-absolute URLs resolve: `/x` names the project file
++/// `<web_root>/x`, or `x` with no web root. Manifests and receipts keep project-relative paths.
++fn project_path(web_root: Option<&str>, url_path: &str) -> String {
++    match web_root {
++        Some(root) => format!("{root}/{url_path}"),
++        None => url_path.to_string(),
++    }
++}
++/// The entry's path as the web root serves it; an entry outside the web root is an error.
++fn entry_web_path(web_root: Option<&str>, entry: &str) -> Result<String, String> {
++    let Some(root) = web_root else { return Ok(entry.to_string()) };
++    valid_relative(root)?;
++    entry
++        .strip_prefix(root)
++        .and_then(|rest| rest.strip_prefix('/'))
++        .map(str::to_string)
++        .ok_or_else(|| format!("entry {entry} is outside the web root {root}"))
+ }
+ fn valid_relative(name: &str) -> Result<(), String> {
+     if name.is_empty()
+@@ -516,7 +586,7 @@ fn respond(
+         && protocol == Some("HTTP/1.1")
+         && first.next().is_none()
+         && hosts == [host];
+-    let asked = if valid { target.and_then(decode_target) } else { None };
++    let asked = if valid { target.and_then(|t| decode_target(t, snapshot.web_root.as_deref())) } else { None };
+     if let Some(name) = &asked {
+         let mut log = snapshot.requested.lock().unwrap_or_else(|e| e.into_inner());
+         if log.paths.len() < MAX_LOGGED_REQUESTS || log.paths.contains(name) {
+diff --git a/crates/cli/src/component_capture.rs b/crates/cli/src/component_capture.rs
+index 6d4a1c92c537a6fac006e25da20e46d78a5bb170..118d6a73bd0d92763a6c7001126dff8488fc68bf 100644
+--- a/crates/cli/src/component_capture.rs
++++ b/crates/cli/src/component_capture.rs
+@@ -10,7 +10,22 @@ use impeccable_context::component_review::capture::{CapturedPreviews, ComponentC
+ use serde_json::{Value, json};
+ use std::{collections::BTreeMap, sync::Arc, time::Duration};
+ 
+-pub struct NativeComponentCapturer;
++/// Captures component previews from the pinned inputs. `web_root` is the project's
++/// `webRoot` setting (or why it is unusable): page previews resolve their
++/// root-absolute URLs under it, so a built site's own `/_astro/x.js` loads.
++pub struct NativeComponentCapturer {
++    web_root: Result<Option<String>, String>,
++}
++impl Default for NativeComponentCapturer {
++    fn default() -> Self {
++        Self { web_root: Ok(None) }
++    }
++}
++impl NativeComponentCapturer {
++    pub fn for_project(project: &std::path::Path) -> Self {
++        Self { web_root: crate::capture_snapshot::web_root(project) }
++    }
++}
+ /// Milliseconds since the epoch, for pinning a capture's clock.
+ pub(crate) fn now_ms() -> f64 {
+     std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map(|d| d.as_millis() as f64).unwrap_or(0.)
+@@ -214,6 +229,7 @@ impl ComponentCapturer for NativeComponentCapturer {
+         packet: &mut Value,
+         inputs: &BTreeMap<String, Vec<u8>>,
+     ) -> Result<CapturedPreviews, String> {
++        let web_root = self.web_root.clone()?;
+         // Failed captures must never leave a partially rewritten review packet.
+         let original_packet = packet;
+         let mut candidate = original_packet.clone();
+@@ -303,7 +319,7 @@ impl ComponentCapturer for NativeComponentCapturer {
+                             inputs.get(name).ok_or("missing pinned dependency")?.clone(),
+                         );
+                     }
+-                    let snapshot = Arc::new(HtmlSnapshot::from_pinned(path.clone(), selected)?);
++                    let snapshot = Arc::new(HtmlSnapshot::from_pinned(path.clone(), selected, web_root.as_deref())?);
+                     let isolation = if isolated && key == "preview" {
+                         Some(json!({"id":id,"targets":targets.get(&path).ok_or("missing component targets")?}))
+                     } else { None };
+@@ -369,11 +385,11 @@ mod tests {
+         let make = |id:&str| json!({"id":id,"box":{"x":0,"y":0,"w":0.05,"h":0.05},"preview":{"kind":"page","url":"/files/kit.html","selector":format!("#{id}")},"dependencies":[]});
+         let mut packet = json!({"schemaVersion":2,"stage":"components","comp":{"url":"/files/comp.png","width":100,"height":100},"components":[make("one"),make("two")]});
+         let original = packet.clone();
+-        let error = NativeComponentCapturer.capture(&mut packet,&inputs).err().unwrap();
++        let error = NativeComponentCapturer::default().capture(&mut packet,&inputs).err().unwrap();
+         assert!(error.contains("one preview:") && error.contains("two preview:") && error.contains("failed (2)"), "{error}");
+         assert_eq!(packet,original);
+         for c in packet["components"].as_array_mut().unwrap() { c["box"] = json!({"x":0,"y":0,"w":1,"h":1}); }
+-        let captures = NativeComponentCapturer.capture(&mut packet,&inputs).unwrap();
++        let captures = NativeComponentCapturer::default().capture(&mut packet,&inputs).unwrap();
+         assert_eq!(captures.evidence["components"].as_array().unwrap().len(),2);
+         assert_eq!(packet["components"][0]["preview"]["kind"],"image");
+     }
+@@ -384,10 +400,10 @@ mod tests {
+         let html=br#"<style>body{margin:0}#piece{position:absolute;left:30px;top:30px;width:20px;height:20px;background:blue}#piece::before{content:'';position:absolute;left:-20px;top:0;width:20px;height:20px;background:red}</style><div id="piece"></div>"#;
+         let inputs=BTreeMap::from([("comp.png".into(),png),("index.html".into(),html.to_vec())]);
+         let mut packet=json!({"schemaVersion":2,"stage":"components","comp":{"url":"/files/comp.png","width":100,"height":100},"components":[{"id":"piece","box":{"x":0.3,"y":0.3,"w":0.2,"h":0.2},"preview":{"kind":"page","url":"/files/index.html","selector":"#piece"},"dependencies":[]}]});
+-        let err=NativeComponentCapturer.capture(&mut packet.clone(),&inputs).err().unwrap();
++        let err=NativeComponentCapturer::default().capture(&mut packet.clone(),&inputs).err().unwrap();
+         assert!(err.contains("clips component content"),"{err}");
+         packet["components"][0]["box"]=json!({"x":0.1,"y":0.3,"w":0.4,"h":0.2});
+-        NativeComponentCapturer.capture(&mut packet,&inputs).unwrap();
++        NativeComponentCapturer::default().capture(&mut packet,&inputs).unwrap();
+     }
+     #[test]
+     #[ignore = "requires Chromium"]
+@@ -396,17 +412,17 @@ mod tests {
+         let html = "<style>body{margin:0}#piece{font:20px 'ReviewFixtureFont',sans-serif}</style><div id='piece'>Hotel review</div>";
+         let mut inputs = BTreeMap::from([("comp.png".into(),png),("index.html".into(),html.as_bytes().to_vec())]);
+         let packet = json!({"schemaVersion":2,"stage":"components","comp":{"url":"/files/comp.png","width":300,"height":100},"components":[{"id":"piece","box":{"x":0,"y":0,"w":1,"h":1},"preview":{"kind":"page","url":"/files/index.html","selector":"#piece"},"dependencies":[]}]});
+-        let error = NativeComponentCapturer.capture(&mut packet.clone(),&inputs).err().unwrap();
++        let error = NativeComponentCapturer::default().capture(&mut packet.clone(),&inputs).err().unwrap();
+         assert!(error.contains("Primary fonts unavailable: ReviewFixtureFont"), "{error}");
+         inputs.insert("index.html".into(),format!("<style>@font-face{{font-family:ReviewFixtureFont;src:url(font.ttf)}}</style>{html}").into_bytes());
+         inputs.insert("font.ttf".into(),include_bytes!("../../../ui/component-review/fonts/albertsans.ttf").to_vec());
+         let mut local = packet.clone();local["components"][0]["dependencies"]=json!(["font.ttf"]);
+-        let capture=NativeComponentCapturer.capture(&mut local,&inputs).unwrap();
++        let capture=NativeComponentCapturer::default().capture(&mut local,&inputs).unwrap();
+         assert_eq!(capture.evidence["components"][0]["views"]["preview"]["fonts"]["primaryFamilies"],json!(["ReviewFixtureFont"]));
+         inputs.insert("index.html".into(),html.replace("'ReviewFixtureFont',sans-serif","sans-serif").into_bytes());
+-        NativeComponentCapturer.capture(&mut packet.clone(),&inputs).unwrap();
++        NativeComponentCapturer::default().capture(&mut packet.clone(),&inputs).unwrap();
+         inputs.insert("index.html".into(),b"<style>body{margin:0}#piece{font:20px -apple-system,BlinkMacSystemFont,Arial,sans-serif}.other{font-family:MissingUnrelatedFont}</style><div id='piece'>System text</div><div class='other'>Unrelated</div>".to_vec());
+-        NativeComponentCapturer.capture(&mut packet.clone(),&inputs).unwrap();
++        NativeComponentCapturer::default().capture(&mut packet.clone(),&inputs).unwrap();
+     }
+     #[test]
+     #[ignore = "requires Chromium"]
+@@ -416,11 +432,11 @@ mod tests {
+         let html = br#"<!doctype html><style>html,body{margin:0}#piece{width:40px;height:40px;background:red}</style><div id="piece"></div><img src="a.png"><img src="b.png">"#;
+         let inputs = BTreeMap::from([("comp.png".into(),png.clone()),("index.html".into(),html.to_vec()),("a.png".into(),png), ("b.png".into(),b"not an image".to_vec())]);
+         let packet = json!({"schemaVersion":2,"stage":"components","comp":{"url":"/files/comp.png","width":40,"height":40},"components":[{"id":"piece","box":{"x":0,"y":0,"w":1,"h":1},"preview":{"kind":"page","url":"/files/index.html","selector":"#piece"},"dependencies":[]}]});
+-        let error = NativeComponentCapturer.capture(&mut packet.clone(),&inputs).err().unwrap();
++        let error = NativeComponentCapturer::default().capture(&mut packet.clone(),&inputs).err().unwrap();
+         assert!(error.contains("a.png") && error.contains("b.png") && error.contains("dependencies"), "{error}");
+         assert!(!error.contains("EncodingError"), "{error}");
+         let mut declared=packet;declared["components"][0]["dependencies"]=json!(["a.png","b.png"]);
+-        let error = NativeComponentCapturer.capture(&mut declared,&inputs).err().unwrap();
++        let error = NativeComponentCapturer::default().capture(&mut declared,&inputs).err().unwrap();
+         assert!(error.contains("b.png") && !error.contains("EncodingError"), "{error}");
+     }
+     #[test]
+@@ -432,7 +448,7 @@ mod tests {
+         let css = b"/* caf\xE9 */ html,body{margin:0}\r\n#piece{width:40px;height:40px;background:blue}".to_vec();
+         let inputs = BTreeMap::from([("comp.png".into(),png),("index.html".into(),html),("a.css".into(),css)]);
+         let mut packet = json!({"schemaVersion":2,"stage":"components","comp":{"url":"/files/comp.png","width":40,"height":40},"components":[{"id":"piece","box":{"x":0,"y":0,"w":1,"h":1},"preview":{"kind":"page","url":"/files/index.html","selector":"#piece"},"dependencies":["a.css"]}]});
+-        let captured = NativeComponentCapturer.capture(&mut packet,&inputs).unwrap();
++        let captured = NativeComponentCapturer::default().capture(&mut packet,&inputs).unwrap();
+         let proof = &captured.evidence["components"][0]["views"]["preview"]["observedDependencies"];
+         assert_eq!(proof["a.css"],hash(&inputs["a.css"]));
+         assert_eq!(proof["index.html"],hash(&inputs["index.html"]));
+@@ -446,7 +462,7 @@ mod tests {
+         let inputs = BTreeMap::from([("comp.png".into(),reference),("index.html".into(),html.to_vec()),("app.js".into(),b"document.body.style.background='lime';document.documentElement.style.background='lime';".to_vec())]);
+         let packet = json!({"schemaVersion":2,"stage":"hero","comp":{"url":"/files/comp.png","width":40,"height":40},"components":[{"id":"hero","box":{"x":0,"y":0,"w":1,"h":1},"preview":{"kind":"page","url":"/files/index.html"},"dependencies":["app.js"]}]});
+         let mut hero = packet.clone();
+-        let captured=NativeComponentCapturer.capture(&mut hero,&inputs).unwrap();
++        let captured=NativeComponentCapturer::default().capture(&mut hero,&inputs).unwrap();
+         let path=hero["components"][0]["preview"]["url"].as_str().unwrap().strip_prefix("/files/").unwrap();
+         let pixels=impeccable_comp::png_io::decode_png(&captured.files[path]).unwrap().image;
+         assert_eq!(&pixels.data[..4], &[0,255,0,255]);
+@@ -454,9 +470,9 @@ mod tests {
+         assert_eq!(proof["kind"],"assembled-page");
+         assert_eq!(proof["observedDependencies"]["app.js"],hash(&inputs["app.js"]));
+         let mut component=packet.clone();component["stage"]=json!("components");component["components"][0]["preview"]["selector"]=json!("#piece");
+-        assert!(NativeComponentCapturer.capture(&mut component,&inputs).err().unwrap().contains("static HTML"));
++        assert!(NativeComponentCapturer::default().capture(&mut component,&inputs).err().unwrap().contains("static HTML"));
+         let mut missing=packet;missing["components"][0]["dependencies"]=json!([]);
+-        assert!(NativeComponentCapturer.capture(&mut missing,&inputs).is_err());
++        assert!(NativeComponentCapturer::default().capture(&mut missing,&inputs).is_err());
+     }
+     // Real browser regression: shared-document crops used to duplicate the
+     // headline in its background card. Run explicitly on a browser-equipped host.
+@@ -476,7 +492,7 @@ mod tests {
+         let inputs = BTreeMap::from([("comp.png".into(),reference),("kit.html".into(),html.to_vec())]);
+         let make = |id:&str| json!({"id":id,"box":{"x":0,"y":0,"w":1,"h":1},"preview":{"kind":"page","url":"/files/kit.html","selector":format!("#{id}")},"dependencies":[]});
+         let mut packet = json!({"schemaVersion":2,"stage":"components","comp":{"url":"/files/comp.png","width":100,"height":100},"components":[make("surface"),make("headline"),make("child"),make("sibling")]});
+-        let captured = NativeComponentCapturer.capture(&mut packet,&inputs).unwrap();
++        let captured = NativeComponentCapturer::default().capture(&mut packet,&inputs).unwrap();
+         let pixels = |index:usize,view:&str,x:usize,y:usize| {
+             let path=packet["components"][index][view]["url"].as_str().unwrap().strip_prefix("/files/").unwrap();
+             let image=impeccable_comp::png_io::decode_png(&captured.files[path]).unwrap().image;
+@@ -494,12 +510,12 @@ mod tests {
+         let mut raster_child = json!({"schemaVersion":2,"stage":"components","comp":{"url":"/files/comp.png","width":100,"height":100},"components":[make("headline"),make("child")]});
+         raster_child["components"][1]["preview"] = json!({"kind":"image","url":"/files/comp.png"});
+         raster_child["components"][1]["context"] = json!({"kind":"page","url":"/files/kit.html","selector":"#child"});
+-        NativeComponentCapturer.capture(&mut raster_child,&inputs).unwrap();
++        NativeComponentCapturer::default().capture(&mut raster_child,&inputs).unwrap();
+         assert_eq!(raster_child["components"][0]["preview"]["isolation"]["excludedComponents"],json!(["child"]));
+         for selector in ["body", "#missing", "div", "#surface"] {
+             let mut broken = json!({"schemaVersion":2,"stage":"components","comp":{"url":"/files/comp.png","width":100,"height":100},"components":[make("surface"),make("headline")]});
+             broken["components"][1]["preview"]["selector"]=json!(selector);
+-            assert!(NativeComponentCapturer.capture(&mut broken,&inputs).is_err(),"{selector}");
++            assert!(NativeComponentCapturer::default().capture(&mut broken,&inputs).is_err(),"{selector}");
+         }
+     }
+     #[test]
+@@ -522,10 +538,10 @@ mod tests {
+         let html=br#"<!doctype html><style>html,body{margin:0}#nav{width:60px;height:40px}span{display:block;width:150px;height:20px;background:red}</style><nav id="nav"><span></span></nav>"#;
+         let inputs=BTreeMap::from([("comp.png".into(),reference),("kit.html".into(),html.to_vec())]);
+         let original=json!({"schemaVersion":2,"stage":"components","comp":{"url":"/files/comp.png","width":200,"height":100},"components":[{"id":"nav","box":{"x":0,"y":0,"w":0.3,"h":0.4},"preview":{"kind":"page","url":"/files/kit.html","selector":"#nav"},"dependencies":[]}]});
+-        let error=NativeComponentCapturer.capture(&mut original.clone(),&inputs).err().unwrap();
++        let error=NativeComponentCapturer::default().capture(&mut original.clone(),&inputs).err().unwrap();
+         assert!(error.contains("review crop clips component content"),"{error}");
+         let mut valid=original;valid["components"][0]["box"]["w"]=json!(0.75);
+-        NativeComponentCapturer.capture(&mut valid,&inputs).unwrap();
++        NativeComponentCapturer::default().capture(&mut valid,&inputs).unwrap();
+     }
+     #[test]
+     fn component_crops_copy_verified_pixels_without_resizing_or_synthetic_edges() {
+diff --git a/crates/cli/src/entry_capture.rs b/crates/cli/src/entry_capture.rs
+index 5574e5d4dade3a4a23b68ce8eaf95ab6022d14f6..9d70ec1a51fc57178e8f1520ca0fae8d971a0200 100644
+--- a/crates/cli/src/entry_capture.rs
++++ b/crates/cli/src/entry_capture.rs
+@@ -1,7 +1,7 @@
+ //! Native static-entry adapter. One immutable snapshot; batches share a browser per viewport.
+ use crate::{
+     asset_capture::CdpAssetRenderer,
+-    capture_snapshot::{HtmlSnapshot, SnapshotSelection},
++    capture_snapshot::{HtmlSnapshot, SnapshotSelection, web_root, web_root_dir},
+     component_capture::render_page,
+ };
+ use impeccable_browser::{cdp::Browser, discovery, html_snapshot::HtmlSnapshot as PageSnapshot};
+@@ -90,7 +90,8 @@ impl CdpEntryRenderer {
+         // The shared gate chooses the entry/spec/reference, never a caller URL.
+         // Spec and comp are bound (hashed and re-verified) but never served: a
+         // page graded against the comp must not be able to show it.
+-        let inventory = static_inventory(&request.root)?;
++        let web_root = web_root(&request.root)?;
++        let inventory = static_inventory(&request.root, web_root.as_deref())?;
+         let served: Vec<String> = inventory
+             .iter()
+             .filter(|p| **p != request.spec && **p != request.reference)
+@@ -101,6 +102,7 @@ impl CdpEntryRenderer {
+             entry: request.artifact.clone(),
+             served,
+             bound: vec![request.spec.clone(), request.reference.clone()],
++            web_root: web_root.clone(),
+         })?);
+         let spec: Value =
+             serde_json::from_slice(snapshot.bytes(&request.spec).ok_or("missing bound spec")?)
+@@ -138,7 +140,7 @@ impl CdpEntryRenderer {
+             ],
+         };
+         if ids.is_empty() {
+-            return capture_text_only(request, snapshot, &inventory, &frames, forbidden, clock);
++            return capture_text_only(request, snapshot, &inventory, web_root.as_deref(), &frames, forbidden, clock);
+         }
+         let comp = snapshot.bytes(&request.reference).ok_or("reference is not bound to snapshot")?;
+         let mut forbidden: Vec<&[u8]> = forbidden.to_vec();
+@@ -286,6 +288,7 @@ fn capture_text_only(
+     request: &EntryRequest,
+     raster: Arc<HtmlSnapshot>,
+     inventory: &[String],
++    web_root: Option<&str>,
+     frames: &[(&str, Option<[u32; 2]>)],
+     forbidden: &[&[u8]],
+     clock: CaptureClock,
+@@ -329,7 +332,7 @@ fn capture_text_only(
+         // policy: a file that never reaches the page cannot show the reference.
+         files.insert(name, bytes.to_vec());
+     }
+-    let page = Arc::new(PageSnapshot::from_pinned(request.artifact.clone(), files)?);
++    let page = Arc::new(PageSnapshot::from_pinned(request.artifact.clone(), files, web_root)?);
+     let env = impeccable_common::process_env();
+     let exe = discovery::find_browser(&env).map_err(|e| format!("browser unavailable: {e:?}"))?;
+     let mut browser = Browser::launch(&exe, &[], false).map_err(|e| e.message)?;
+@@ -493,7 +496,8 @@ fn forbidden_content(name: &str, bytes: &[u8], forbidden: &[&[u8]]) -> Option<&'
+ 
+ /// Enumerate only static browser files. Never serve hidden state, source-only
+ /// extensions or package trees. A bound/required file omitted here is an error.
+-pub fn static_inventory(root: &Path) -> Result<Vec<String>, String> {
++/// With a `web_root` only that folder is walked; names stay project-relative.
++pub fn static_inventory(root: &Path, web_root: Option<&str>) -> Result<Vec<String>, String> {
+     fn walk(
+         root: &Path,
+         dir: &Path,
+@@ -569,6 +573,10 @@ pub fn static_inventory(root: &Path) -> Result<Vec<String>, String> {
+     }
+     let root = fs::canonicalize(root).map_err(|e| e.to_string())?;
+     let mut out = Vec::new();
+-    walk(&root, &root, 0, &mut 0, &mut out)?;
++    let start = match web_root {
++        Some(web_root) => web_root_dir(&root, web_root)?,
++        None => root.clone(),
++    };
++    walk(&root, &start, 0, &mut 0, &mut out)?;
+     Ok(out)
+ }
+diff --git a/crates/cli/src/router.rs b/crates/cli/src/router.rs
+index 6dbac9475ece7c6829137841370100a4ea19ab94..4bfa5489214db0bd380717128c71733b0cac99d2 100644
+--- a/crates/cli/src/router.rs
++++ b/crates/cli/src/router.rs
+@@ -350,11 +350,10 @@ fn run_inner(args: &[String], io: &mut Io, pack: InstalledPack) -> i32 {
+         "telemetry" => impeccable_context::run_telemetry(rest, io),
+         "generate-image" => impeccable_context::run_generate_image(rest, io),
+         "serve-question" => impeccable_context::run_serve_question(rest, io),
+-        "component-review" => impeccable_context::component_review::run_with_capturer(
+-            rest,
+-            io,
+-            Some(&mut crate::component_capture::NativeComponentCapturer),
+-        ),
++        "component-review" => {
++            let mut capturer = crate::component_capture::NativeComponentCapturer::for_project(&io.cwd);
++            impeccable_context::component_review::run_with_capturer(rest, io, Some(&mut capturer))
++        }
+         // comp-fidelity verbs (crates/comp-verbs over crates/comp)
+         "first-viewport" => crate::first_viewport::run(rest, io),
+         "shot" => crate::shot::run(rest, io),
+diff --git a/crates/cli/tests/capture_snapshot.rs b/crates/cli/tests/capture_snapshot.rs
+index 8d7d1dea894c8585fbac346a84e20e657fde8b22..7db921373d2a54288ee3c00571ea9a4431163fcd 100644
+--- a/crates/cli/tests/capture_snapshot.rs
++++ b/crates/cli/tests/capture_snapshot.rs
+@@ -1,4 +1,5 @@
+-use impeccable::capture_snapshot::{HtmlSnapshot, SnapshotSelection};
++use impeccable::capture_snapshot::{HtmlSnapshot, SnapshotSelection, web_root};
++use std::sync::Arc;
+ use std::{
+     fs,
+     path::PathBuf,
+@@ -41,6 +42,7 @@ impl Fixture {
+                 ".impeccable/spec.json".into(),
+                 ".impeccable/comp.png".into(),
+             ],
++            web_root: None,
+         }
+     }
+ }
+@@ -517,3 +519,136 @@ fn snapshot_server_serves_around_idle_and_late_connections_and_closes_them_on_dr
+     assert!(matches!(idle.read(&mut buf), Ok(0) | Err(_)));
+     assert!(closed.elapsed() < Duration::from_secs(4), "dropping the server left a connection open");
+ }
++
++/// A built site under `site/dist` whose page loads root-absolute URLs, with the
++/// approved comp bound from inside the web root and the spec outside it.
++fn web_fixture(f: &Fixture) -> SnapshotSelection {
++    fs::create_dir_all(f.0.join("site/dist/assets")).unwrap();
++    for (name, bytes) in [
++        ("site/dist/index.html", "<img src='/assets/art.png'>"),
++        ("site/dist/assets/art.png", "dist asset"),
++        ("site/dist/comp.png", "comp inside the web root"),
++        ("site/dist/other.html", "other"),
++    ] {
++        fs::write(f.0.join(name), bytes).unwrap();
++    }
++    SnapshotSelection {
++        root: f.0.clone(),
++        entry: "site/dist/index.html".into(),
++        served: vec!["site/dist/index.html".into(), "site/dist/assets/art.png".into()],
++        bound: vec![".impeccable/spec.json".into(), "site/dist/comp.png".into()],
++        web_root: Some("site/dist".into()),
++    }
++}
++
++#[test]
++fn web_root_resolves_root_absolute_urls_and_keeps_project_relative_manifests() {
++    let f = Fixture::new();
++    let s = HtmlSnapshot::freeze(web_fixture(&f)).unwrap();
++    assert_eq!(s.serve_path("/assets/art.png?v=1"), Some("site/dist/assets/art.png".into()));
++    assert_eq!(s.serve_path("/index.html"), Some("site/dist/index.html".into()));
++    for route in ["/site/dist/index.html", "/other.html", "/assets/missing.png", "/", "/../index.html", "/%2e%2e/index.html"] {
++        assert!(s.serve_path(route).is_none(), "{route}");
++    }
++    assert_eq!(s.entry(), "site/dist/index.html");
++    let paths: Vec<_> = s.manifest()["files"].as_array().unwrap().iter().map(|f| f["path"].as_str().unwrap()).collect();
++    assert_eq!(paths, [".impeccable/spec.json", "site/dist/assets/art.png", "site/dist/comp.png", "site/dist/index.html"]);
++    assert!(s.bytes("site/dist/assets/art.png").is_some());
++}
++
++#[test]
++fn web_root_server_answers_under_the_root_and_never_serves_bound_files() {
++    use std::{io::{Read, Write}, net::TcpStream, sync::Arc};
++    let f = Fixture::new();
++    let snapshot = Arc::new(HtmlSnapshot::freeze(web_fixture(&f)).unwrap());
++    let server = snapshot.serve().unwrap();
++    let url = server.entry_url();
++    assert!(url.ends_with("/index.html"), "{url}");
++    let host = url.strip_prefix("http://").unwrap().split('/').next().unwrap();
++    let get = |path: &str| {
++        let mut stream = TcpStream::connect(host).unwrap();
++        stream.set_read_timeout(Some(std::time::Duration::from_secs(5))).unwrap();
++        write!(stream, "GET {path} HTTP/1.1\r\nHost: {host}\r\nConnection: close\r\n\r\n").unwrap();
++        let mut response = Vec::new();
++        stream.read_to_end(&mut response).unwrap();
++        String::from_utf8_lossy(&response).into_owned()
++    };
++    let art = get("/assets/art.png");
++    assert!(art.starts_with("HTTP/1.1 200 OK") && art.ends_with("dist asset"), "{art}");
++    // The comp lies inside the web root and is bound, never served.
++    assert!(get("/comp.png").starts_with("HTTP/1.1 404"));
++    assert!(get("/other.html").starts_with("HTTP/1.1 404"));
++    // Requests are logged by project path, so the entry gate can tell a page asked for the comp.
++    assert_eq!(snapshot.take_requested().unwrap(), ["site/dist/assets/art.png", "site/dist/comp.png", "site/dist/other.html"]);
++    assert!(snapshot.is_served("site/dist/assets/art.png") && !snapshot.is_served("site/dist/comp.png"));
++}
++
++#[test]
++fn web_root_refuses_an_entry_outside_it_and_serves_a_wider_root_with_its_path() {
++    let f = Fixture::new();
++    let mut outside = web_fixture(&f);
++    outside.entry = "index.html".into();
++    outside.served.push("index.html".into());
++    let error = HtmlSnapshot::freeze(outside).err().unwrap();
++    assert!(error.contains("outside the web root"), "{error}");
++    let mut sibling = web_fixture(&f);
++    sibling.web_root = Some("site/dist/assets".into());
++    assert!(HtmlSnapshot::freeze(sibling).err().unwrap().contains("outside the web root"));
++    // `site/disk` is a prefix of the entry's folder name but not a parent of it.
++    let mut prefix = web_fixture(&f);
++    prefix.web_root = Some("site/di".into());
++    assert!(HtmlSnapshot::freeze(prefix).is_err());
++    let mut wider = web_fixture(&f);
++    wider.web_root = Some("site".into());
++    let s = Arc::new(HtmlSnapshot::freeze(wider).unwrap());
++    assert!(s.serve().unwrap().entry_url().ends_with("/dist/index.html"));
++    assert_eq!(s.serve_path("/dist/assets/art.png"), Some("site/dist/assets/art.png".into()));
++    for bad in ["../x", "/site", "site/", "site//dist", "site/./dist", "site\\dist"] {
++        let mut selection = web_fixture(&f);
++        selection.web_root = Some(bad.into());
++        assert!(HtmlSnapshot::freeze(selection).is_err(), "{bad}");
++    }
++}
++
++#[test]
++fn unset_web_root_serves_project_relative_paths_as_before() {
++    let f = Fixture::new();
++    let s = Arc::new(HtmlSnapshot::freeze(f.selection()).unwrap());
++    assert_eq!(s.serve_path("/assets/art.png"), Some("assets/art.png".into()));
++    assert!(s.serve_path("/art.png").is_none());
++    assert!(s.serve().unwrap().entry_url().ends_with("/index.html"));
++}
++
++#[test]
++fn web_root_setting_is_read_from_config_with_local_override_and_validated() {
++    let f = Fixture::new();
++    let config = |name: &str, body: &str| fs::write(f.0.join(".impeccable").join(name), body).unwrap();
++    assert_eq!(web_root(&f.0), Ok(None));
++    fs::create_dir_all(f.0.join("site/dist")).unwrap();
++    fs::create_dir_all(f.0.join("site/public")).unwrap();
++    config("config.json", r#"{"buildPath":"comp","webRoot":"site/dist"}"#);
++    assert_eq!(web_root(&f.0), Ok(Some("site/dist".into())));
++    config("config.local.json", r#"{"webRoot":"site/public"}"#);
++    assert_eq!(web_root(&f.0), Ok(Some("site/public".into())));
++    config("config.local.json", r#"{"webRoot":null}"#);
++    assert_eq!(web_root(&f.0), Ok(None));
++    config("config.local.json", "not json");
++    assert_eq!(web_root(&f.0), Ok(Some("site/dist".into())));
++    fs::remove_file(f.0.join(".impeccable/config.local.json")).unwrap();
++    for bad in [r#""../outside""#, r#""/abs""#, r#""site/dist/""#, r#""""#, r#""site/../site""#, "7", r#""site/missing""#, r#""site/dist/index.html""#] {
++        config("config.json", &format!(r#"{{"webRoot":{bad}}}"#));
++        assert!(web_root(&f.0).is_err(), "{bad}");
++    }
++    fs::write(f.0.join("site/dist/index.html"), "x").unwrap();
++    config("config.json", r#"{"webRoot":"site/dist/index.html"}"#);
++    assert!(web_root(&f.0).is_err(), "a file is not a web root");
++    #[cfg(unix)]
++    {
++        std::os::unix::fs::symlink(f.0.join("site/dist"), f.0.join("linked")).unwrap();
++        config("config.json", r#"{"webRoot":"linked"}"#);
++        assert!(web_root(&f.0).unwrap_err().contains("symlink"));
++        std::os::unix::fs::symlink(f.0.join("site"), f.0.join("via")).unwrap();
++        config("config.json", r#"{"webRoot":"via/dist"}"#);
++        assert!(web_root(&f.0).is_err());
++    }
++}
+diff --git a/crates/cli/tests/component_capture.rs b/crates/cli/tests/component_capture.rs
+index c6735432f7511489806e85ef7af0f11b15370e56..30386acd0e7281cb9c51169320d180737dac15e3 100644
+--- a/crates/cli/tests/component_capture.rs
++++ b/crates/cli/tests/component_capture.rs
+@@ -132,3 +132,37 @@ fn captures_code_and_png_with_real_pixels_and_rejects_missing_inputs_without_rep
+     assert!(!script.status.success());
+     assert!(String::from_utf8_lossy(&script.stderr).contains("static HTML/CSS/SVG"));
+ }
++
++#[test]
++fn page_previews_resolve_root_absolute_urls_under_the_web_root() {
++    if impeccable_browser::discovery::find_browser(&std::env::vars().collect()).is_err() {
++        eprintln!("skip: browser unavailable");
++        return;
++    }
++    let f = Fixture::new();
++    let dist = f.project.join("site/dist");
++    fs::create_dir_all(dist.join("_astro")).unwrap();
++    fs::copy(f.project.join("art.png"), dist.join("art.png")).unwrap();
++    fs::write(dist.join("index.html"), "<!doctype html><link rel='stylesheet' href='/_astro/c.css'><body><button>Book</button><img src='/art.png' width='24' height='24'></body>").unwrap();
++    fs::write(dist.join("_astro/c.css"), "body{margin:0;background:#faf5ec}").unwrap();
++    let mut input = f.manifest();
++    input["components"][1]["preview"]["path"] = json!("site/dist/index.html");
++    input["components"][1]["dependencies"] = json!(["site/dist/_astro/c.css", "site/dist/art.png"]);
++    // Without the setting the page's root-absolute URLs name files the snapshot does not hold.
++    let output = f.capture(&input);
++    assert!(!output.status.success());
++    assert!(String::from_utf8_lossy(&output.stderr).contains("/art.png"), "{}", String::from_utf8_lossy(&output.stderr));
++    fs::create_dir_all(f.project.join(".impeccable")).unwrap();
++    fs::write(f.project.join(".impeccable/config.json"), r#"{"webRoot":"site/dist"}"#).unwrap();
++    let state = f.state(&f.capture(&input));
++    let proof = &state["capture"]["components"][1]["views"]["preview"];
++    assert_eq!(proof["entry"], "site/dist/index.html");
++    assert!(proof["observedDependencies"]["site/dist/_astro/c.css"].is_string());
++    assert!(proof["observedDependencies"]["site/dist/art.png"].is_string());
++    assert!(proof["observedDependencies"]["site/dist/index.html"].is_string());
++    // An unusable setting fails the capture instead of falling back to the project root.
++    fs::write(f.project.join(".impeccable/config.json"), r#"{"webRoot":"site/nope"}"#).unwrap();
++    let output = f.capture(&input);
++    assert!(!output.status.success());
++    assert!(String::from_utf8_lossy(&output.stderr).contains("webRoot"), "{}", String::from_utf8_lossy(&output.stderr));
++}
+diff --git a/crates/cli/tests/entry_capture.rs b/crates/cli/tests/entry_capture.rs
+index eefb0dbb018d7f3023827a4c41fba1a46b139a41..2a47aa1780a242d9a9bb6d589fa070fa40366813 100644
+--- a/crates/cli/tests/entry_capture.rs
++++ b/crates/cli/tests/entry_capture.rs
+@@ -80,16 +80,74 @@ impl Drop for Fixture {
+ fn native_inventory_excludes_private_and_package_trees() {
+     let f = Fixture::new();
+     assert_eq!(
+-        static_inventory(&f.0).unwrap(),
++        static_inventory(&f.0, None).unwrap(),
+         vec!["assets/art.png", "index.html"]
+     );
+     #[cfg(unix)]
+     {
+         std::os::unix::fs::symlink(".env", f.0.join("asset.png")).unwrap();
+-        assert!(static_inventory(&f.0).is_err());
++        assert!(static_inventory(&f.0, None).is_err());
+     }
+ }
+ #[test]
++fn web_root_inventory_walks_only_that_folder_with_project_relative_names() {
++    let f = Fixture::new();
++    fs::create_dir_all(f.0.join("site/dist/_astro")).unwrap();
++    fs::create_dir_all(f.0.join("site/src")).unwrap();
++    for name in ["site/dist/index.html", "site/dist/_astro/x.js", "site/dist/comp.png", "site/src/page.css"] {
++        fs::write(f.0.join(name), "x").unwrap();
++    }
++    assert_eq!(
++        static_inventory(&f.0, Some("site/dist")).unwrap(),
++        vec!["site/dist/_astro/x.js", "site/dist/comp.png", "site/dist/index.html"]
++    );
++    assert!(static_inventory(&f.0, Some("site/missing")).is_err());
++    assert!(static_inventory(&f.0, Some("../site")).is_err());
++    assert_eq!(static_inventory(&f.0, None).unwrap().len(), 6, "unset web root walks the project");
++    #[cfg(unix)]
++    {
++        std::os::unix::fs::symlink(f.0.join("site/dist"), f.0.join("site/linked")).unwrap();
++        assert!(static_inventory(&f.0, Some("site/linked")).is_err());
++    }
++}
++#[test]
++fn entry_capture_under_a_web_root_binds_project_relative_files_and_refuses_the_comp() {
++    if !browser_available() {
++        return;
++    }
++    let f = Fixture::new();
++    fs::create_dir_all(f.0.join("site/dist/assets")).unwrap();
++    fs::write(f.0.join("site/dist/index.html"), format!("{STYLE}<img src='/assets/art.png'>")).unwrap();
++    fs::copy(f.0.join("assets/art.png"), f.0.join("site/dist/assets/art.png")).unwrap();
++    fs::write(
++        f.0.join(".impeccable/spec.json"),
++        r#"{"comp":".impeccable/comp.png","compSize":{"width":200,"height":200},"regions":[{"id":"art","medium":"raster","kind":"plate","plate":"site/dist/assets/art.png","px":{"x":20,"y":20,"w":80,"h":80}}]}"#,
++    )
++    .unwrap();
++    fs::write(f.0.join(".impeccable/config.json"), r#"{"webRoot":"site/dist"}"#).unwrap();
++    let mut request = f.request(EntryStage::Hero);
++    request.artifact = "site/dist/index.html".into();
++    let captured = CdpEntryRenderer.capture_entry(&request).unwrap();
++    captured.verify_current().unwrap();
++    let report = &captured.evidence().report;
++    let served: Vec<_> = report["servedToPage"].as_array().unwrap().iter().map(|f| f["path"].as_str().unwrap().to_string()).collect();
++    assert_eq!(served, ["site/dist/assets/art.png", "site/dist/index.html"]);
++    assert_eq!(report["artifact"], "site/dist/index.html");
++    // An entry outside the web root is an error, not a silent project-root capture.
++    request.artifact = "index.html".into();
++    let error = CdpEntryRenderer.capture_entry(&request).err().unwrap();
++    assert!(error.contains("outside the web root"), "{error}");
++    // The comp lies inside the web root: still bound, never served, and a page that asks for it is refused.
++    fs::copy(f.0.join(".impeccable/comp.png"), f.0.join("site/dist/comp.png")).unwrap();
++    let spec = fs::read_to_string(f.0.join(".impeccable/spec.json")).unwrap().replace(".impeccable/comp.png", "site/dist/comp.png");
++    fs::write(f.0.join(".impeccable/spec.json"), spec).unwrap();
++    fs::write(f.0.join("site/dist/index.html"), format!("{STYLE}<img src='/assets/art.png'><img src='/comp.png' style='opacity:.01'>")).unwrap();
++    request.artifact = "site/dist/index.html".into();
++    request.reference = "site/dist/comp.png".into();
++    let error = CdpEntryRenderer.capture_entry(&request).err().unwrap().replace('\\', "/");
++    assert!(error.contains("loads the approved comp (site/dist/comp.png)"), "{error}");
++}
++#[test]
+ fn entry_renderer_returns_fresh_hero_and_responsive_pixels_with_live_input_guard() {
+     if impeccable_browser::discovery::find_browser(&std::env::vars().collect()).is_err() {
+         eprintln!("skip: browser unavailable");
+diff --git a/crates/context/src/staleness.rs b/crates/context/src/staleness.rs
+index 4264ba307b2cec5e98940075819fc0c82a9507e2..01a2ee50fa1b84c03a91df4e13a5032ace838505 100644
+--- a/crates/context/src/staleness.rs
++++ b/crates/context/src/staleness.rs
+@@ -35,8 +35,8 @@ pub fn finding(id: &str, artifact: &str, path: Option<String>, severity: &'stati
+     Finding { id: id.to_string(), artifact: artifact.to_string(), path, severity, summary, fix }
+ }
+ 
+-const KNOWN_CONFIG_KEYS: [&str; 11] =
+-    ["hook", "detector", "updateCheck", "stalenessCheck", "projectRoots", "buildPath", "browser", "telemetry", "reports", "$schema", "version"];
++const KNOWN_CONFIG_KEYS: [&str; 12] =
++    ["hook", "detector", "updateCheck", "stalenessCheck", "projectRoots", "buildPath", "browser", "telemetry", "reports", "webRoot", "$schema", "version"];
+ const BUILD_PATH_VALUES: [&str; 2] = ["comp", "code"];
+ const DIRECTION_WORK_PATHS: [&str; 2] = [".impeccable/surfaces", ".impeccable/mocks/decision"];
+ const KNOWN_DETECTOR_KEYS: [&str; 5] = ["ignoreRules", "ignoreFiles", "ignoreValues", "designSystem", "extensions"];
+diff --git a/docs/CLI-CONTRACT.md b/docs/CLI-CONTRACT.md
+index dc0d054c23f847161f795d0062350b01609550b9..cf40730557adc8e9dc7c67268e20c52c8d924c95 100644
+--- a/docs/CLI-CONTRACT.md
++++ b/docs/CLI-CONTRACT.md
+@@ -445,6 +445,7 @@ A before/after comparison of a page's wiring, the markup a redesign can drop wit
+                   "designSystem": { "enabled": true }, "advisoryRules": "include"|"exclude" },
+     "hook": { "consent": "accepted"|"declined", ... }, "updateCheck": true }
+   ```
++- `webRoot` (engine addition, read by native capture): a project-relative folder such as `"site/dist"` that a built site's root-absolute URLs (`/_astro/x.js`, `/media/a.webp`) resolve under. `config.local.json` wins over `config.json`; `null` unsets. It must be a plain relative path (normal components only, no `..`, no trailing slash) to an existing directory reached through no symlink; any other value is an error, never a fallback to the project root. Unset, a request `/x` names the project file `x`. With it set, the snapshot servers of `component-review capture` (page previews) and of native entry capture answer `GET /p` with the project file `<webRoot>/p`, the entry URL is the entry's path relative to the web root (an entry outside it is an error: `entry <path> is outside the web root <webRoot>`), and the static inventory of native entry capture walks only that folder. Everything recorded stays project-relative: manifests, `servedToPage`, receipts, pinned files, component `dependencies` (`site/dist/_astro/x.js`) and `finish.captureInputs`, so verification is unchanged. The spec and the comp are still bound and never served, even when one lies inside the web root, and a page that asks for the comp is refused as before. The snapshot limits (1,024 files, 128 MB) are unchanged.
+ - `readDetectionConfig(root)`: start `{ignoreRules:[],ignoreFiles:[],ignoreValues:[],designSystem:{enabled:true},extensions:[]}`; for shared then local: apply legacy `raw.hook.*` section then `raw.detector.*`. Arrays are unioned (`uniqueStrings`, String-coerced); ignoreValues merged by key `rule\0value\0sortedFiles.join('\x1f')` (later wins); `designSystem.enabled` false only when literally `false`; `advisoryRules` copied only if `'include'|'exclude'`; `extensions` merges normalized `detector.extensions` entries by ext, later source wins (string → engine `html`; `{ext, engine}` → `text` only when engine is literally `"text"`). Invalid/non-array `extensions` skipped. Invalid JSON / non-object files are ignored silently. **No validation errors are ever raised by the CLI**; the only validation of ignore lists lives in `skill/scripts/lib/staleness-deep.mjs checkDetectorIgnores` (doctor): unknown `ignoreRules` ids vs live `ANTIPATTERNS` → finding `detector-ignore-rules-unknown` (severity `mention`); non-glob `ignoreFiles` entries that don't exist → `detector-ignore-files-missing`.
+ - `normalizeIgnoreValue(v)`: trim, strip one leading/trailing quote, `+`→space, collapse whitespace, lowercase. Rules lowercased/trimmed.
+ - `normalizeIgnoreValueEntries`: keeps `{rule, value, [files], [createdAt], [reason]}` in **that key order**; `file` (string) and `files` merged, trimmed, deduped.
+@@ -932,7 +933,7 @@ Tier 1 `collectBootFindings(ctx, extras)` order:
+ 1. `checkProduct(product, productPath||'PRODUCT.md')`: for each deprecated heading present (`/^##\s+Register\s*$/im`): `product-deprecated-register` (mention, artifact `PRODUCT.md`, summary ``PRODUCT.md still carries a `## Register` section. <reason>``, fix ``Treat `## Register` as absent for every decision this session. Offer to delete the section; do not let its value influence the work either way.``). Then unstamped AND none of the V4 sections -> `product-schema-legacy` (route, summary `PRODUCT.md has no schema stamp and none of the sections the current record adds (Positioning, Operating Context, Evidence on Hand, Product Principles), so it predates this version of the product record.`, fix ``Offer `init`, which preserves confirmed answers and fills the gaps by interview. Do not rewrite the file from inference.``); stamped < 1 -> `product-schema-outdated` (route).
+ 2. Only when product exists: `checkNativePlatformEvidence({projectRoot, platform, product, productPath})`: skip if platform is non-null and not `'web'`. Evidence: files `pubspec.yaml`(adaptive, "a Flutter pubspec.yaml"), `ios/Podfile`(ios), `android/build.gradle`(android), `android/build.gradle.kts`(android), `ios/Runner.xcodeproj`(ios); package.json deps/devDeps `react-native`, `expo`, `@react-native/metro-config` (all adaptive). Suggested = `adaptive` if >1 platform or any adaptive, else the one. `platform-native-evidence` (mention, path productPath): summary `<PRODUCT.md declares \`## Platform: web\` | PRODUCT.md has no \`## Platform\` section, so the project resolves to web | no PRODUCT.md declares a platform, so the project resolves to web>, but the project carries <reasons joined ' and '>. Web guidance is being applied to a native codebase, and the iOS and Android references never load.`; fix ``Ask the user whether `## Platform` should be `<suggested>`. If it should, write the value and load the matching native reference before designing.``
+ 3. `checkDesignSidecar({designPath(abs), sidecarCandidates, projectRoot})`: first existing candidate. Not canonical -> `design-sidecar-legacy-path` (auto, path rel present, summary `The design sidecar sits at <rel>, a location kept only for backward compatibility.`, fix `Move it to <rel canonical> the next time the sidecar is written. No user decision is needed.`). Parsed JSON with schemaVersion null or < 2 -> `design-sidecar-schema-outdated` (route; summary `<rel> is schemaVersion <unset|n>; the current sidecar is 2. Token primitives moved to the DESIGN.md frontmatter, so the old shape carries values that are now read from two places.`; fix ``Offer `document` to regenerate the sidecar. It reads the existing DESIGN.md, so no interview is needed.``). DESIGN.md mtime > sidecar mtime -> `design-sidecar-stale` (mention).
+-4. `checkConfig({projectRoot, repoRoot})`: for each root and `config.json`, `config.local.json` (must parse to a non-array object): unknown top-level keys outside `hook, detector, updateCheck, stalenessCheck, projectRoots, buildPath, $schema, version` -> `config-unknown-keys` (mention); `buildPath` present and not `comp|code` -> `config-invalid-build-path` (mention); `detector` object keys outside `ignoreRules, ignoreFiles, ignoreValues, designSystem, extensions` -> `config-unknown-detector-keys` (mention). Path = rel to projectRoot.
++4. `checkConfig({projectRoot, repoRoot})`: for each root and `config.json`, `config.local.json` (must parse to a non-array object): unknown top-level keys outside `hook, detector, updateCheck, stalenessCheck, projectRoots, buildPath, webRoot, $schema, version` -> `config-unknown-keys` (mention); `buildPath` present and not `comp|code` -> `config-invalid-build-path` (mention); `detector` object keys outside `ignoreRules, ignoreFiles, ignoreValues, designSystem, extensions` -> `config-unknown-detector-keys` (mention). Path = rel to projectRoot.
+ 5. `checkBuildPathUnset`: needs projectRoot and product; any `buildPath` key in any of the four configs -> []; else if `.impeccable/surfaces` or `.impeccable/mocks/decision` exists under projectRoot -> `config-build-path-unset` (mention, path `.impeccable/config.json`).
+ 6. `checkSurfaceBriefs({candidates, projectRoot})`: briefs whose primaryTarget is a non-URL, non-`route:` string that does not exist under projectRoot -> one `surface-brief-orphaned` (mention, path = joined brief paths, summary `<n> persisted surface brief(s) name a primary target that no longer exists: <path> → <target>; ...`).
+ 7. When `extras.projectRootPatterns` given (only monorepo root, no target, patterns declared): `checkProjectRoots` -> `config-project-roots-match-nothing` (mention) if any positive pattern and zero candidates.
+-- 
+2.56.1
+

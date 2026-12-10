@@ -1,0 +1,112 @@
+From 67230ed7cffe5851f92923bca3bba8df6bfd44a6 Mon Sep 17 00:00:00 2001
+From: Syl <syl@sperg.net>
+Date: Tue, 3 Nov 2026 18:18:41 -0500
+Subject: [PATCH 2/3] Fix: ignore local()-only font faces that error in the
+ component font check
+
+A face whose every source is local() cannot fail to download; its error
+status only means the host lacks that installed font. Count only faces that
+load a URL, reading sources from the @font-face rules. A face whose rule
+cannot be found keeps the strict reading.
+
+Upstream-issue: https://github.com/pbakaus/impeccable/issues/1937
+---
+ crates/cli/src/component_capture.rs     | 18 ++++++++--
+ crates/cli/src/component_font_errors.js | 47 +++++++++++++++++++++++++
+ 2 files changed, 63 insertions(+), 2 deletions(-)
+ create mode 100644 crates/cli/src/component_font_errors.js
+
+diff --git a/crates/cli/src/component_capture.rs b/crates/cli/src/component_capture.rs
+index 118d6a73bd0d92763a6c7001126dff8488fc68bf..5a0acb36c3549a117910eb8b87e970ae6c3deccc 100644
+--- a/crates/cli/src/component_capture.rs
++++ b/crates/cli/src/component_capture.rs
+@@ -104,10 +104,10 @@ pub(crate) fn render_page(
+         page.evaluate_value_in_world(&world, &supported).map_err(|e|e.message)?;
+         let inspect = r#"(async()=>{
+           await Promise.race([(async()=>{await document.fonts.ready;const failed=await Promise.all([...document.images].map(async i=>{try{await i.decode();return null;}catch{const src=i.currentSrc||i.getAttribute('src')||'(missing src)';return src.startsWith('data:')?'(inline image)':new URL(src,location.href).pathname;}}));if(failed.some(Boolean))throw Error('Images failed to decode: '+[...new Set(failed.filter(Boolean))].join(', ')+'. Check dependencies for missing or invalid images.');})(),new Promise((_,reject)=>setTimeout(()=>reject(Error('component resources did not settle')),5000))]);
+-          if([...document.fonts].some(f=>f.status==='error'))throw Error('A component font failed to load.');
++          if(FONTERRORS.length)throw Error('A component font failed to load.');
+           if(document.getAnimations().some(a=>a.playState==='running'))throw Error('Component is animated; provide its static review state.');
+           return {html:document.documentElement.outerHTML,svg:document.querySelectorAll('svg').length,images:document.images.length,controls:document.querySelectorAll('button,input,select,textarea,a[href]').length};
+-        })()"#.replace("ASSEMBLED", if assembled { "true" } else { "false" });
++        })()"#.replace("ASSEMBLED", if assembled { "true" } else { "false" }).replace("FONTERRORS", include_str!("component_font_errors.js").trim());
+         let dom=page.evaluate_value_in_world(&world,&inspect).map_err(|e|e.message)?;
+         // Only the entry capture asks; review proofs keep their shape.
+         let raster_coverage = if measure_raster {
+@@ -426,6 +426,20 @@ mod tests {
+     }
+     #[test]
+     #[ignore = "requires Chromium"]
++    fn local_only_face_that_errors_passes_but_failed_url_face_still_fails() {
++        let png = impeccable_comp::png_io::encode_png(&impeccable_comp::raster::create_image(300,100,[255;4]),&[]).unwrap();
++        // Real covers everything but "B", so "B" falls through to the second face and loads it.
++        let page = |second: &str| format!("<style>@font-face{{font-family:Real;src:url(font.ttf);unicode-range:U+0-41,U+43-10FFFF}}@font-face{{font-family:Second;{second}}}body{{margin:0}}#piece{{font:20px Real,Second,sans-serif}}</style><div id='piece'>AB</div>");
++        let inputs = |second: &str| BTreeMap::from([("comp.png".to_string(),png.clone()),("index.html".to_string(),page(second).into_bytes()),("font.ttf".to_string(),include_bytes!("../../../ui/component-review/fonts/albertsans.ttf").to_vec())]);
++        let packet = json!({"schemaVersion":2,"stage":"components","comp":{"url":"/files/comp.png","width":300,"height":100},"components":[{"id":"piece","box":{"x":0,"y":0,"w":1,"h":1},"preview":{"kind":"page","url":"/files/index.html","selector":"#piece"},"dependencies":["font.ttf"]}]});
++        NativeComponentCapturer::default().capture(&mut packet.clone(),&inputs("src:local('Impeccable No Such Installed Font'),local('Another Missing One')")).unwrap();
++        let error = NativeComponentCapturer::default().capture(&mut packet.clone(),&inputs("src:local('Impeccable No Such Installed Font'),url(missing.ttf)")).err().unwrap();
++        assert!(error.contains("font") || error.contains("missing.ttf"), "{error}");
++        let error = NativeComponentCapturer::default().capture(&mut packet.clone(),&inputs("src:url(missing.ttf)")).err().unwrap();
++        assert!(error.contains("font") || error.contains("missing.ttf"), "{error}");
++    }
++    #[test]
++    #[ignore = "requires Chromium"]
+     fn shared_document_reports_all_missing_images_before_decode_and_names_corrupt_images() {
+         let image = impeccable_comp::raster::create_image(40,40,[255,255,255,255]);
+         let png = impeccable_comp::png_io::encode_png(&image,&[]).unwrap();
+diff --git a/crates/cli/src/component_font_errors.js b/crates/cli/src/component_font_errors.js
+new file mode 100644
+index 0000000000000000000000000000000000000000..e3d1f808b91a5aa671b5c48796b7f9f0bb592a28
+--- /dev/null
++++ b/crates/cli/src/component_font_errors.js
+@@ -0,0 +1,47 @@
++// Faces that failed to load, minus those that cannot have failed to download.
++// A face whose every source is local() only means the host lacks that
++// installed font, which local() defines as harmless (Astro's metric-matched
++// fallback faces are local("Times New Roman") only). A face whose @font-face
++// rule cannot be found keeps the strict reading: it counts as failed.
++(() => {
++  const norm = v => String(v ?? '').replace(/["']/g, '').replace(/\s+/g, ' ').trim().toLowerCase();
++  const localOnly = src => {
++    const flat = String(src || '').replace(/"(?:[^"\\]|\\.)*"|'(?:[^'\\]|\\.)*'/g, '""');
++    const parts = []; let depth = 0, from = 0;
++    for (let i = 0; i < flat.length; i++) {
++      if (flat[i] === '(') depth++;
++      else if (flat[i] === ')') depth--;
++      else if (flat[i] === ',' && depth === 0) { parts.push(flat.slice(from, i)); from = i + 1; }
++    }
++    parts.push(flat.slice(from));
++    return parts.every(p => /^\s*local\(/i.test(p));
++  };
++  const fontRules = [];
++  const seen = new Set();
++  const walk = sheet => {
++    if (!sheet || seen.has(sheet)) return;
++    seen.add(sheet);
++    let rules; try { rules = sheet.cssRules; } catch { return; }
++    const visit = list => {
++      for (const rule of list) {
++        if (rule.type === CSSRule.FONT_FACE_RULE) fontRules.push(rule);
++        else if (rule.type === CSSRule.IMPORT_RULE) walk(rule.styleSheet);
++        else if (rule.cssRules) visit(rule.cssRules);
++      }
++    };
++    visit(rules);
++  };
++  for (const sheet of document.styleSheets) walk(sheet);
++  for (const sheet of document.adoptedStyleSheets || []) walk(sheet);
++  const descriptor = (rule, name, fallback) => rule.style.getPropertyValue(name) || fallback;
++  const rulesFor = face => fontRules.filter(rule =>
++    norm(descriptor(rule, 'font-family', '')) === norm(face.family) &&
++    norm(descriptor(rule, 'font-style', 'normal')) === norm(face.style) &&
++    norm(descriptor(rule, 'font-weight', 'normal')) === norm(face.weight) &&
++    norm(descriptor(rule, 'unicode-range', 'U+0-10FFFF')) === norm(face.unicodeRange));
++  return [...document.fonts].filter(face => {
++    if (face.status !== 'error') return false;
++    const rules = rulesFor(face);
++    return !(rules.length && rules.every(rule => localOnly(rule.style.getPropertyValue('src'))));
++  }).map(face => face.family);
++})()
+-- 
+2.56.1
+

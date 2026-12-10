@@ -1,0 +1,104 @@
+name: patched-engine
+# Builds Impeccable's engine from each new upstream release with the patches in
+# patches/ applied, and publishes it as a release of this repository. The logic
+# lives in scripts/patched-engine.sh, so each step also runs by hand.
+#
+# A run builds the current stable and beta versions, except those that already
+# have a release for this patch set or an open failure issue. A build that
+# fails opens an issue; fixing the patches or closing the issue lifts the skip.
+on:
+  schedule:
+    - cron: '17 5 * * *'
+  workflow_dispatch:
+    inputs:
+      version:
+        description: Upstream skill version to build, for example 4.13.6. Empty builds the stable and beta versions.
+        required: false
+        type: string
+      force:
+        description: Build again even if a release for this patch set exists or a failure issue is open.
+        required: false
+        type: boolean
+        default: false
+  push:
+    branches: [patches]
+    paths:
+      - 'patches/**'
+      - 'scripts/**'
+      - '.github/workflows/patched-engine.yml'
+# One build at a time, so build numbers never collide. A queued run waits.
+concurrency:
+  group: patched-engine
+  cancel-in-progress: false
+permissions:
+  contents: read
+defaults:
+  run:
+    shell: bash
+jobs:
+  plan:
+    # Releases are tagged on the patches branch, so only that branch may run.
+    if: github.ref == 'refs/heads/patches'
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    permissions:
+      contents: read
+      issues: read
+    outputs:
+      matrix: ${{ steps.plan.outputs.matrix }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - name: Plan the builds
+        id: plan
+        env:
+          GH_TOKEN: ${{ github.token }}
+          VERSION: ${{ inputs.version }}
+          FORCE: ${{ inputs.force }}
+        run: |
+          args=()
+          [ -z "$VERSION" ] || args+=("$VERSION")
+          [ "$FORCE" != true ] || args+=(--force)
+          matrix="$(scripts/patched-engine.sh plan "${args[@]}")"
+          echo "matrix=$matrix" >> "$GITHUB_OUTPUT"
+          echo "matrix: $matrix"
+  build:
+    name: build ${{ matrix.version }}
+    needs: plan
+    if: needs.plan.outputs.matrix != '[]'
+    runs-on: ubuntu-latest
+    timeout-minutes: 90
+    permissions:
+      contents: write
+      issues: write
+    strategy:
+      fail-fast: false
+      matrix:
+        include: ${{ fromJSON(needs.plan.outputs.matrix) }}
+    env:
+      GH_TOKEN: ${{ github.token }}
+      VERSION: ${{ matrix.version }}
+      BUILD: ${{ matrix.n }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
+        with:
+          node-version: 24
+      - name: Apply the patches to upstream
+        run: scripts/patched-engine.sh apply "$VERSION" "$RUNNER_TEMP/src"
+      - name: Install the build and test tools
+        run: sudo apt-get update && sudo apt-get install -y musl-tools lsof
+      - name: Build the engine
+        id: build
+        run: echo "bin=$(scripts/patched-engine.sh build "$RUNNER_TEMP/src")" >> "$GITHUB_OUTPUT"
+      - name: Run the oracle suite
+        env:
+          BIN: ${{ steps.build.outputs.bin }}
+        run: scripts/patched-engine.sh oracle "$RUNNER_TEMP/src" "$BIN"
+      - name: Publish the release
+        env:
+          BIN: ${{ steps.build.outputs.bin }}
+        run: scripts/patched-engine.sh publish "$VERSION" "$BUILD" "$RUNNER_TEMP/src" "$BIN"
