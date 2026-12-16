@@ -1,7 +1,7 @@
-From fe5d91299a22d46bc9b357376da245ab18bc76f0 Mon Sep 17 00:00:00 2001
+From c4e7322315d6b1dd1f215aa4da2e2c1b40321b8d Mon Sep 17 00:00:00 2001
 From: Syl <syl@sperg.net>
 Date: Mon, 2 Nov 2026 21:42:05 -0500
-Subject: [PATCH 1/3] Feature: webRoot setting so snapshot servers resolve
+Subject: [PATCH] feat(capture): webRoot setting so snapshot servers resolve
  root-absolute URLs under a built site
 
 A built site (`site/dist/index.html`) loads root-absolute URLs such as
@@ -20,6 +20,9 @@ project-relative, so verification is unchanged; the spec and comp stay bound
 and are never served, even when one lies inside the web root. The snapshot file
 and byte limits are unchanged. Unset, behaviour is as before.
 
+`impeccable doctor` recognizes `webRoot` as a config key, so the oracle goldens
+that list the recognized keys are re-recorded with it.
+
 Upstream-issue: https://github.com/pbakaus/impeccable/issues/1938
 ---
  crates/browser/src/html_snapshot.rs           |  35 ++++-
@@ -33,9 +36,16 @@ Upstream-issue: https://github.com/pbakaus/impeccable/issues/1938
  crates/cli/tests/capture_snapshot.rs          | 137 +++++++++++++++++-
  crates/cli/tests/component_capture.rs         |  34 +++++
  crates/cli/tests/entry_capture.rs             |  62 +++++++-
- crates/context/src/staleness.rs               |   4 +-
+ crates/context/src/staleness.rs               |   3 +-
  docs/CLI-CONTRACT.md                          |   3 +-
- 13 files changed, 519 insertions(+), 45 deletions(-)
+ .../doctor-config-local-and-shared.json       | Bin 906 -> 917 bytes
+ .../oracle/golden/doctor-legacy-fix-json.json | Bin 9390 -> 9401 bytes
+ .../doctor-legacy-fix-no-overwrite.json       | Bin 4902 -> 4913 bytes
+ .../golden/doctor-legacy-fix-twice.json       | Bin 16865 -> 16898 bytes
+ tests/oracle/golden/doctor-legacy-fix.json    | Bin 5751 -> 5762 bytes
+ tests/oracle/golden/doctor-legacy-json.json   | Bin 7768 -> 7779 bytes
+ .../golden/doctor-order-boot-and-deep.json    | Bin 3124 -> 3135 bytes
+ 20 files changed, 519 insertions(+), 44 deletions(-)
 
 diff --git a/crates/browser/src/html_snapshot.rs b/crates/browser/src/html_snapshot.rs
 index bc37cb1495f24c5cdc57137b680584e482056d29..f18d773f2b494eb8d34d2c1778fd90dff4bdac69 100644
@@ -303,7 +313,7 @@ index 5c9345a878f55da3d035e5cda3b59b6bc4be68ad..af271eefaf5e6497b97c0ef2af04625a
      let regions: Vec<String> = if config["regions"].is_array() {
          serde_json::from_value(config["regions"].clone())?
 diff --git a/crates/cli/src/capture_snapshot.rs b/crates/cli/src/capture_snapshot.rs
-index 0867009f240f2c801d8d618da2b96079ef190919..d2fddbe37a9b70f1502a656f22e062162f3c81fb 100644
+index 32a4b626ba69f099a4ffbe5bf7bf583bc579163e..b4404b220513b9da9c5b5e7ef18b411621ffc1ec 100644
 --- a/crates/cli/src/capture_snapshot.rs
 +++ b/crates/cli/src/capture_snapshot.rs
 @@ -33,10 +33,14 @@ pub struct SnapshotSelection {
@@ -337,7 +347,7 @@ index 0867009f240f2c801d8d618da2b96079ef190919..d2fddbe37a9b70f1502a656f22e06216
              served,
              files,
              manifest,
-@@ -290,7 +296,7 @@ impl HtmlSnapshot {
+@@ -309,7 +315,7 @@ impl HtmlSnapshot {
      }
      /// Strict origin-form routes. Decode percent-encoded UTF-8, but never separators.
      pub fn serve_path(&self, target: &str) -> Option<String> {
@@ -346,7 +356,7 @@ index 0867009f240f2c801d8d618da2b96079ef190919..d2fddbe37a9b70f1502a656f22e06216
      }
      pub fn serve(self: &Arc<Self>) -> Result<SnapshotServer, String> {
          let listener = TcpListener::bind("127.0.0.1:0").map_err(|e| e.to_string())?;
-@@ -321,14 +327,60 @@ impl HtmlSnapshot {
+@@ -340,14 +346,60 @@ impl HtmlSnapshot {
          });
          Ok(SnapshotServer {
              host,
@@ -409,7 +419,7 @@ index 0867009f240f2c801d8d618da2b96079ef190919..d2fddbe37a9b70f1502a656f22e06216
      let raw = target.strip_prefix('/')?.split('?').next()?;
      let mut bytes = Vec::new();
      let input = raw.as_bytes();
-@@ -349,7 +401,25 @@ fn decode_target(target: &str) -> Option<String> {
+@@ -368,7 +420,25 @@ fn decode_target(target: &str) -> Option<String> {
      }
      let name = String::from_utf8(bytes).ok()?;
      valid_relative(&name).ok()?;
@@ -436,7 +446,7 @@ index 0867009f240f2c801d8d618da2b96079ef190919..d2fddbe37a9b70f1502a656f22e06216
  }
  fn valid_relative(name: &str) -> Result<(), String> {
      if name.is_empty()
-@@ -516,7 +586,7 @@ fn respond(
+@@ -535,7 +605,7 @@ fn respond(
          && protocol == Some("HTTP/1.1")
          && first.next().is_none()
          && hosts == [host];
@@ -446,7 +456,7 @@ index 0867009f240f2c801d8d618da2b96079ef190919..d2fddbe37a9b70f1502a656f22e06216
          let mut log = snapshot.requested.lock().unwrap_or_else(|e| e.into_inner());
          if log.paths.len() < MAX_LOGGED_REQUESTS || log.paths.contains(name) {
 diff --git a/crates/cli/src/component_capture.rs b/crates/cli/src/component_capture.rs
-index 6d4a1c92c537a6fac006e25da20e46d78a5bb170..118d6a73bd0d92763a6c7001126dff8488fc68bf 100644
+index bef723dc578da8e30805f0906f72667c5d838a57..3a32ce46f3a941169342091b7d1264a582af5ef8 100644
 --- a/crates/cli/src/component_capture.rs
 +++ b/crates/cli/src/component_capture.rs
 @@ -10,7 +10,22 @@ use impeccable_context::component_review::capture::{CapturedPreviews, ComponentC
@@ -473,7 +483,7 @@ index 6d4a1c92c537a6fac006e25da20e46d78a5bb170..118d6a73bd0d92763a6c7001126dff84
  /// Milliseconds since the epoch, for pinning a capture's clock.
  pub(crate) fn now_ms() -> f64 {
      std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map(|d| d.as_millis() as f64).unwrap_or(0.)
-@@ -214,6 +229,7 @@ impl ComponentCapturer for NativeComponentCapturer {
+@@ -217,6 +232,7 @@ impl ComponentCapturer for NativeComponentCapturer {
          packet: &mut Value,
          inputs: &BTreeMap<String, Vec<u8>>,
      ) -> Result<CapturedPreviews, String> {
@@ -481,7 +491,7 @@ index 6d4a1c92c537a6fac006e25da20e46d78a5bb170..118d6a73bd0d92763a6c7001126dff84
          // Failed captures must never leave a partially rewritten review packet.
          let original_packet = packet;
          let mut candidate = original_packet.clone();
-@@ -303,7 +319,7 @@ impl ComponentCapturer for NativeComponentCapturer {
+@@ -306,7 +322,7 @@ impl ComponentCapturer for NativeComponentCapturer {
                              inputs.get(name).ok_or("missing pinned dependency")?.clone(),
                          );
                      }
@@ -490,7 +500,7 @@ index 6d4a1c92c537a6fac006e25da20e46d78a5bb170..118d6a73bd0d92763a6c7001126dff84
                      let isolation = if isolated && key == "preview" {
                          Some(json!({"id":id,"targets":targets.get(&path).ok_or("missing component targets")?}))
                      } else { None };
-@@ -369,11 +385,11 @@ mod tests {
+@@ -372,11 +388,11 @@ mod tests {
          let make = |id:&str| json!({"id":id,"box":{"x":0,"y":0,"w":0.05,"h":0.05},"preview":{"kind":"page","url":"/files/kit.html","selector":format!("#{id}")},"dependencies":[]});
          let mut packet = json!({"schemaVersion":2,"stage":"components","comp":{"url":"/files/comp.png","width":100,"height":100},"components":[make("one"),make("two")]});
          let original = packet.clone();
@@ -504,7 +514,7 @@ index 6d4a1c92c537a6fac006e25da20e46d78a5bb170..118d6a73bd0d92763a6c7001126dff84
          assert_eq!(captures.evidence["components"].as_array().unwrap().len(),2);
          assert_eq!(packet["components"][0]["preview"]["kind"],"image");
      }
-@@ -384,10 +400,10 @@ mod tests {
+@@ -387,10 +403,10 @@ mod tests {
          let html=br#"<style>body{margin:0}#piece{position:absolute;left:30px;top:30px;width:20px;height:20px;background:blue}#piece::before{content:'';position:absolute;left:-20px;top:0;width:20px;height:20px;background:red}</style><div id="piece"></div>"#;
          let inputs=BTreeMap::from([("comp.png".into(),png),("index.html".into(),html.to_vec())]);
          let mut packet=json!({"schemaVersion":2,"stage":"components","comp":{"url":"/files/comp.png","width":100,"height":100},"components":[{"id":"piece","box":{"x":0.3,"y":0.3,"w":0.2,"h":0.2},"preview":{"kind":"page","url":"/files/index.html","selector":"#piece"},"dependencies":[]}]});
@@ -517,7 +527,7 @@ index 6d4a1c92c537a6fac006e25da20e46d78a5bb170..118d6a73bd0d92763a6c7001126dff84
      }
      #[test]
      #[ignore = "requires Chromium"]
-@@ -396,17 +412,17 @@ mod tests {
+@@ -399,17 +415,17 @@ mod tests {
          let html = "<style>body{margin:0}#piece{font:20px 'ReviewFixtureFont',sans-serif}</style><div id='piece'>Hotel review</div>";
          let mut inputs = BTreeMap::from([("comp.png".into(),png),("index.html".into(),html.as_bytes().to_vec())]);
          let packet = json!({"schemaVersion":2,"stage":"components","comp":{"url":"/files/comp.png","width":300,"height":100},"components":[{"id":"piece","box":{"x":0,"y":0,"w":1,"h":1},"preview":{"kind":"page","url":"/files/index.html","selector":"#piece"},"dependencies":[]}]});
@@ -539,7 +549,7 @@ index 6d4a1c92c537a6fac006e25da20e46d78a5bb170..118d6a73bd0d92763a6c7001126dff84
      }
      #[test]
      #[ignore = "requires Chromium"]
-@@ -416,11 +432,11 @@ mod tests {
+@@ -419,11 +435,11 @@ mod tests {
          let html = br#"<!doctype html><style>html,body{margin:0}#piece{width:40px;height:40px;background:red}</style><div id="piece"></div><img src="a.png"><img src="b.png">"#;
          let inputs = BTreeMap::from([("comp.png".into(),png.clone()),("index.html".into(),html.to_vec()),("a.png".into(),png), ("b.png".into(),b"not an image".to_vec())]);
          let packet = json!({"schemaVersion":2,"stage":"components","comp":{"url":"/files/comp.png","width":40,"height":40},"components":[{"id":"piece","box":{"x":0,"y":0,"w":1,"h":1},"preview":{"kind":"page","url":"/files/index.html","selector":"#piece"},"dependencies":[]}]});
@@ -553,7 +563,7 @@ index 6d4a1c92c537a6fac006e25da20e46d78a5bb170..118d6a73bd0d92763a6c7001126dff84
          assert!(error.contains("b.png") && !error.contains("EncodingError"), "{error}");
      }
      #[test]
-@@ -432,7 +448,7 @@ mod tests {
+@@ -435,7 +451,7 @@ mod tests {
          let css = b"/* caf\xE9 */ html,body{margin:0}\r\n#piece{width:40px;height:40px;background:blue}".to_vec();
          let inputs = BTreeMap::from([("comp.png".into(),png),("index.html".into(),html),("a.css".into(),css)]);
          let mut packet = json!({"schemaVersion":2,"stage":"components","comp":{"url":"/files/comp.png","width":40,"height":40},"components":[{"id":"piece","box":{"x":0,"y":0,"w":1,"h":1},"preview":{"kind":"page","url":"/files/index.html","selector":"#piece"},"dependencies":["a.css"]}]});
@@ -562,7 +572,7 @@ index 6d4a1c92c537a6fac006e25da20e46d78a5bb170..118d6a73bd0d92763a6c7001126dff84
          let proof = &captured.evidence["components"][0]["views"]["preview"]["observedDependencies"];
          assert_eq!(proof["a.css"],hash(&inputs["a.css"]));
          assert_eq!(proof["index.html"],hash(&inputs["index.html"]));
-@@ -446,7 +462,7 @@ mod tests {
+@@ -449,7 +465,7 @@ mod tests {
          let inputs = BTreeMap::from([("comp.png".into(),reference),("index.html".into(),html.to_vec()),("app.js".into(),b"document.body.style.background='lime';document.documentElement.style.background='lime';".to_vec())]);
          let packet = json!({"schemaVersion":2,"stage":"hero","comp":{"url":"/files/comp.png","width":40,"height":40},"components":[{"id":"hero","box":{"x":0,"y":0,"w":1,"h":1},"preview":{"kind":"page","url":"/files/index.html"},"dependencies":["app.js"]}]});
          let mut hero = packet.clone();
@@ -571,7 +581,7 @@ index 6d4a1c92c537a6fac006e25da20e46d78a5bb170..118d6a73bd0d92763a6c7001126dff84
          let path=hero["components"][0]["preview"]["url"].as_str().unwrap().strip_prefix("/files/").unwrap();
          let pixels=impeccable_comp::png_io::decode_png(&captured.files[path]).unwrap().image;
          assert_eq!(&pixels.data[..4], &[0,255,0,255]);
-@@ -454,9 +470,9 @@ mod tests {
+@@ -457,9 +473,9 @@ mod tests {
          assert_eq!(proof["kind"],"assembled-page");
          assert_eq!(proof["observedDependencies"]["app.js"],hash(&inputs["app.js"]));
          let mut component=packet.clone();component["stage"]=json!("components");component["components"][0]["preview"]["selector"]=json!("#piece");
@@ -583,7 +593,7 @@ index 6d4a1c92c537a6fac006e25da20e46d78a5bb170..118d6a73bd0d92763a6c7001126dff84
      }
      // Real browser regression: shared-document crops used to duplicate the
      // headline in its background card. Run explicitly on a browser-equipped host.
-@@ -476,7 +492,7 @@ mod tests {
+@@ -479,7 +495,7 @@ mod tests {
          let inputs = BTreeMap::from([("comp.png".into(),reference),("kit.html".into(),html.to_vec())]);
          let make = |id:&str| json!({"id":id,"box":{"x":0,"y":0,"w":1,"h":1},"preview":{"kind":"page","url":"/files/kit.html","selector":format!("#{id}")},"dependencies":[]});
          let mut packet = json!({"schemaVersion":2,"stage":"components","comp":{"url":"/files/comp.png","width":100,"height":100},"components":[make("surface"),make("headline"),make("child"),make("sibling")]});
@@ -592,7 +602,7 @@ index 6d4a1c92c537a6fac006e25da20e46d78a5bb170..118d6a73bd0d92763a6c7001126dff84
          let pixels = |index:usize,view:&str,x:usize,y:usize| {
              let path=packet["components"][index][view]["url"].as_str().unwrap().strip_prefix("/files/").unwrap();
              let image=impeccable_comp::png_io::decode_png(&captured.files[path]).unwrap().image;
-@@ -494,12 +510,12 @@ mod tests {
+@@ -497,12 +513,12 @@ mod tests {
          let mut raster_child = json!({"schemaVersion":2,"stage":"components","comp":{"url":"/files/comp.png","width":100,"height":100},"components":[make("headline"),make("child")]});
          raster_child["components"][1]["preview"] = json!({"kind":"image","url":"/files/comp.png"});
          raster_child["components"][1]["context"] = json!({"kind":"page","url":"/files/kit.html","selector":"#child"});
@@ -607,7 +617,7 @@ index 6d4a1c92c537a6fac006e25da20e46d78a5bb170..118d6a73bd0d92763a6c7001126dff84
          }
      }
      #[test]
-@@ -522,10 +538,10 @@ mod tests {
+@@ -525,10 +541,10 @@ mod tests {
          let html=br#"<!doctype html><style>html,body{margin:0}#nav{width:60px;height:40px}span{display:block;width:150px;height:20px;background:red}</style><nav id="nav"><span></span></nav>"#;
          let inputs=BTreeMap::from([("comp.png".into(),reference),("kit.html".into(),html.to_vec())]);
          let original=json!({"schemaVersion":2,"stage":"components","comp":{"url":"/files/comp.png","width":200,"height":100},"components":[{"id":"nav","box":{"x":0,"y":0,"w":0.3,"h":0.4},"preview":{"kind":"page","url":"/files/kit.html","selector":"#nav"},"dependencies":[]}]});
@@ -621,7 +631,7 @@ index 6d4a1c92c537a6fac006e25da20e46d78a5bb170..118d6a73bd0d92763a6c7001126dff84
      #[test]
      fn component_crops_copy_verified_pixels_without_resizing_or_synthetic_edges() {
 diff --git a/crates/cli/src/entry_capture.rs b/crates/cli/src/entry_capture.rs
-index 5574e5d4dade3a4a23b68ce8eaf95ab6022d14f6..9d70ec1a51fc57178e8f1520ca0fae8d971a0200 100644
+index a2126d52b17512dda84e8418726882252b94cb1b..41ed69d812321bf4e1385ff97a51945c39b800bd 100644
 --- a/crates/cli/src/entry_capture.rs
 +++ b/crates/cli/src/entry_capture.rs
 @@ -1,7 +1,7 @@
@@ -651,8 +661,8 @@ index 5574e5d4dade3a4a23b68ce8eaf95ab6022d14f6..9d70ec1a51fc57178e8f1520ca0fae8d
          })?);
          let spec: Value =
              serde_json::from_slice(snapshot.bytes(&request.spec).ok_or("missing bound spec")?)
-@@ -138,7 +140,7 @@ impl CdpEntryRenderer {
-             ],
+@@ -133,7 +135,7 @@ impl CdpEntryRenderer {
+             }
          };
          if ids.is_empty() {
 -            return capture_text_only(request, snapshot, &inventory, &frames, forbidden, clock);
@@ -660,7 +670,7 @@ index 5574e5d4dade3a4a23b68ce8eaf95ab6022d14f6..9d70ec1a51fc57178e8f1520ca0fae8d
          }
          let comp = snapshot.bytes(&request.reference).ok_or("reference is not bound to snapshot")?;
          let mut forbidden: Vec<&[u8]> = forbidden.to_vec();
-@@ -286,6 +288,7 @@ fn capture_text_only(
+@@ -296,6 +298,7 @@ fn capture_text_only(
      request: &EntryRequest,
      raster: Arc<HtmlSnapshot>,
      inventory: &[String],
@@ -668,7 +678,7 @@ index 5574e5d4dade3a4a23b68ce8eaf95ab6022d14f6..9d70ec1a51fc57178e8f1520ca0fae8d
      frames: &[(&str, Option<[u32; 2]>)],
      forbidden: &[&[u8]],
      clock: CaptureClock,
-@@ -329,7 +332,7 @@ fn capture_text_only(
+@@ -339,7 +342,7 @@ fn capture_text_only(
          // policy: a file that never reaches the page cannot show the reference.
          files.insert(name, bytes.to_vec());
      }
@@ -677,7 +687,7 @@ index 5574e5d4dade3a4a23b68ce8eaf95ab6022d14f6..9d70ec1a51fc57178e8f1520ca0fae8d
      let env = impeccable_common::process_env();
      let exe = discovery::find_browser(&env).map_err(|e| format!("browser unavailable: {e:?}"))?;
      let mut browser = Browser::launch(&exe, &[], false).map_err(|e| e.message)?;
-@@ -493,7 +496,8 @@ fn forbidden_content(name: &str, bytes: &[u8], forbidden: &[&[u8]]) -> Option<&'
+@@ -503,7 +506,8 @@ fn forbidden_content(name: &str, bytes: &[u8], forbidden: &[&[u8]]) -> Option<&'
  
  /// Enumerate only static browser files. Never serve hidden state, source-only
  /// extensions or package trees. A bound/required file omitted here is an error.
@@ -687,7 +697,7 @@ index 5574e5d4dade3a4a23b68ce8eaf95ab6022d14f6..9d70ec1a51fc57178e8f1520ca0fae8d
      fn walk(
          root: &Path,
          dir: &Path,
-@@ -569,6 +573,10 @@ pub fn static_inventory(root: &Path) -> Result<Vec<String>, String> {
+@@ -579,7 +583,11 @@ pub fn static_inventory(root: &Path) -> Result<Vec<String>, String> {
      }
      let root = fs::canonicalize(root).map_err(|e| e.to_string())?;
      let mut out = Vec::new();
@@ -699,11 +709,12 @@ index 5574e5d4dade3a4a23b68ce8eaf95ab6022d14f6..9d70ec1a51fc57178e8f1520ca0fae8d
 +    walk(&root, &start, 0, &mut 0, &mut out)?;
      Ok(out)
  }
+ 
 diff --git a/crates/cli/src/router.rs b/crates/cli/src/router.rs
-index 6dbac9475ece7c6829137841370100a4ea19ab94..4bfa5489214db0bd380717128c71733b0cac99d2 100644
+index 8578aed131c6a5c8ff77da9c227bb40024064eed..ba5ba31cf906bd27cb728b1c26da2436314bba8a 100644
 --- a/crates/cli/src/router.rs
 +++ b/crates/cli/src/router.rs
-@@ -350,11 +350,10 @@ fn run_inner(args: &[String], io: &mut Io, pack: InstalledPack) -> i32 {
+@@ -475,11 +475,10 @@ fn run_inner(args: &[String], io: &mut Io, pack: InstalledPack) -> i32 {
          "telemetry" => impeccable_context::run_telemetry(rest, io),
          "generate-image" => impeccable_context::run_generate_image(rest, io),
          "serve-question" => impeccable_context::run_serve_question(rest, io),
@@ -876,12 +887,12 @@ index 8d7d1dea894c8585fbac346a84e20e657fde8b22..7db921373d2a54288ee3c00571ea9a44
 +    }
 +}
 diff --git a/crates/cli/tests/component_capture.rs b/crates/cli/tests/component_capture.rs
-index c6735432f7511489806e85ef7af0f11b15370e56..30386acd0e7281cb9c51169320d180737dac15e3 100644
+index 9e13be08b2cd94b83a5d7dd81ea8da5a625f3e1e..00868446f2f99d187ffe3e0ce155b0796d4a5858 100644
 --- a/crates/cli/tests/component_capture.rs
 +++ b/crates/cli/tests/component_capture.rs
-@@ -132,3 +132,37 @@ fn captures_code_and_png_with_real_pixels_and_rejects_missing_inputs_without_rep
-     assert!(!script.status.success());
-     assert!(String::from_utf8_lossy(&script.stderr).contains("static HTML/CSS/SVG"));
+@@ -300,3 +300,37 @@ body { margin: 0; font-family: "PrimaryWebFont", "Alegreya fallback: Missing Hos
+         String::from_utf8_lossy(&scripted.stderr)
+     );
  }
 +
 +#[test]
@@ -918,7 +929,7 @@ index c6735432f7511489806e85ef7af0f11b15370e56..30386acd0e7281cb9c51169320d18073
 +    assert!(String::from_utf8_lossy(&output.stderr).contains("webRoot"), "{}", String::from_utf8_lossy(&output.stderr));
 +}
 diff --git a/crates/cli/tests/entry_capture.rs b/crates/cli/tests/entry_capture.rs
-index eefb0dbb018d7f3023827a4c41fba1a46b139a41..2a47aa1780a242d9a9bb6d589fa070fa40366813 100644
+index ffc45f376447865a3f119e98f2745eed54bc29ba..dd8080f29d83293bff129f607c8979e9c3c60bce 100644
 --- a/crates/cli/tests/entry_capture.rs
 +++ b/crates/cli/tests/entry_capture.rs
 @@ -80,16 +80,74 @@ impl Drop for Fixture {
@@ -999,22 +1010,28 @@ index eefb0dbb018d7f3023827a4c41fba1a46b139a41..2a47aa1780a242d9a9bb6d589fa070fa
      if impeccable_browser::discovery::find_browser(&std::env::vars().collect()).is_err() {
          eprintln!("skip: browser unavailable");
 diff --git a/crates/context/src/staleness.rs b/crates/context/src/staleness.rs
-index 4264ba307b2cec5e98940075819fc0c82a9507e2..01a2ee50fa1b84c03a91df4e13a5032ace838505 100644
+index c537862ef064f92dd0de71d05337fa5d5bda74e2..33097d2352f9f3c9a8636d58d898e95177847d13 100644
 --- a/crates/context/src/staleness.rs
 +++ b/crates/context/src/staleness.rs
-@@ -35,8 +35,8 @@ pub fn finding(id: &str, artifact: &str, path: Option<String>, severity: &'stati
+@@ -35,7 +35,7 @@ pub fn finding(id: &str, artifact: &str, path: Option<String>, severity: &'stati
      Finding { id: id.to_string(), artifact: artifact.to_string(), path, severity, summary, fix }
  }
  
--const KNOWN_CONFIG_KEYS: [&str; 11] =
--    ["hook", "detector", "updateCheck", "stalenessCheck", "projectRoots", "buildPath", "browser", "telemetry", "reports", "$schema", "version"];
-+const KNOWN_CONFIG_KEYS: [&str; 12] =
-+    ["hook", "detector", "updateCheck", "stalenessCheck", "projectRoots", "buildPath", "browser", "telemetry", "reports", "webRoot", "$schema", "version"];
- const BUILD_PATH_VALUES: [&str; 2] = ["comp", "code"];
- const DIRECTION_WORK_PATHS: [&str; 2] = [".impeccable/surfaces", ".impeccable/mocks/decision"];
- const KNOWN_DETECTOR_KEYS: [&str; 5] = ["ignoreRules", "ignoreFiles", "ignoreValues", "designSystem", "extensions"];
+-const KNOWN_CONFIG_KEYS: [&str; 12] = [
++const KNOWN_CONFIG_KEYS: [&str; 13] = [
+     "hook",
+     "detector",
+     "updateCheck",
+@@ -46,6 +46,7 @@ const KNOWN_CONFIG_KEYS: [&str; 12] = [
+     "browser",
+     "telemetry",
+     "reports",
++    "webRoot",
+     "$schema",
+     "version",
+ ];
 diff --git a/docs/CLI-CONTRACT.md b/docs/CLI-CONTRACT.md
-index dc0d054c23f847161f795d0062350b01609550b9..cf40730557adc8e9dc7c67268e20c52c8d924c95 100644
+index 20e08f724ea9b84a4de252654001218d6a0161c0..2f391907070189b1206db4ce701b0dac6662d55b 100644
 --- a/docs/CLI-CONTRACT.md
 +++ b/docs/CLI-CONTRACT.md
 @@ -445,6 +445,7 @@ A before/after comparison of a page's wiring, the markup a redesign can drop wit
@@ -1025,17 +1042,80 @@ index dc0d054c23f847161f795d0062350b01609550b9..cf40730557adc8e9dc7c67268e20c52c
  - `readDetectionConfig(root)`: start `{ignoreRules:[],ignoreFiles:[],ignoreValues:[],designSystem:{enabled:true},extensions:[]}`; for shared then local: apply legacy `raw.hook.*` section then `raw.detector.*`. Arrays are unioned (`uniqueStrings`, String-coerced); ignoreValues merged by key `rule\0value\0sortedFiles.join('\x1f')` (later wins); `designSystem.enabled` false only when literally `false`; `advisoryRules` copied only if `'include'|'exclude'`; `extensions` merges normalized `detector.extensions` entries by ext, later source wins (string → engine `html`; `{ext, engine}` → `text` only when engine is literally `"text"`). Invalid/non-array `extensions` skipped. Invalid JSON / non-object files are ignored silently. **No validation errors are ever raised by the CLI**; the only validation of ignore lists lives in `skill/scripts/lib/staleness-deep.mjs checkDetectorIgnores` (doctor): unknown `ignoreRules` ids vs live `ANTIPATTERNS` → finding `detector-ignore-rules-unknown` (severity `mention`); non-glob `ignoreFiles` entries that don't exist → `detector-ignore-files-missing`.
  - `normalizeIgnoreValue(v)`: trim, strip one leading/trailing quote, `+`→space, collapse whitespace, lowercase. Rules lowercased/trimmed.
  - `normalizeIgnoreValueEntries`: keeps `{rule, value, [files], [createdAt], [reason]}` in **that key order**; `file` (string) and `files` merged, trimmed, deduped.
-@@ -932,7 +933,7 @@ Tier 1 `collectBootFindings(ctx, extras)` order:
+@@ -933,7 +934,7 @@ Tier 1 `collectBootFindings(ctx, extras)` order:
  1. `checkProduct(product, productPath||'PRODUCT.md')`: for each deprecated heading present (`/^##\s+Register\s*$/im`): `product-deprecated-register` (mention, artifact `PRODUCT.md`, summary ``PRODUCT.md still carries a `## Register` section. <reason>``, fix ``Treat `## Register` as absent for every decision this session. Offer to delete the section; do not let its value influence the work either way.``). Then unstamped AND none of the V4 sections -> `product-schema-legacy` (route, summary `PRODUCT.md has no schema stamp and none of the sections the current record adds (Positioning, Operating Context, Evidence on Hand, Product Principles), so it predates this version of the product record.`, fix ``Offer `init`, which preserves confirmed answers and fills the gaps by interview. Do not rewrite the file from inference.``); stamped < 1 -> `product-schema-outdated` (route).
  2. Only when product exists: `checkNativePlatformEvidence({projectRoot, platform, product, productPath})`: skip if platform is non-null and not `'web'`. Evidence: files `pubspec.yaml`(adaptive, "a Flutter pubspec.yaml"), `ios/Podfile`(ios), `android/build.gradle`(android), `android/build.gradle.kts`(android), `ios/Runner.xcodeproj`(ios); package.json deps/devDeps `react-native`, `expo`, `@react-native/metro-config` (all adaptive). Suggested = `adaptive` if >1 platform or any adaptive, else the one. `platform-native-evidence` (mention, path productPath): summary `<PRODUCT.md declares \`## Platform: web\` | PRODUCT.md has no \`## Platform\` section, so the project resolves to web | no PRODUCT.md declares a platform, so the project resolves to web>, but the project carries <reasons joined ' and '>. Web guidance is being applied to a native codebase, and the iOS and Android references never load.`; fix ``Ask the user whether `## Platform` should be `<suggested>`. If it should, write the value and load the matching native reference before designing.``
  3. `checkDesignSidecar({designPath(abs), sidecarCandidates, projectRoot})`: first existing candidate. Not canonical -> `design-sidecar-legacy-path` (auto, path rel present, summary `The design sidecar sits at <rel>, a location kept only for backward compatibility.`, fix `Move it to <rel canonical> the next time the sidecar is written. No user decision is needed.`). Parsed JSON with schemaVersion null or < 2 -> `design-sidecar-schema-outdated` (route; summary `<rel> is schemaVersion <unset|n>; the current sidecar is 2. Token primitives moved to the DESIGN.md frontmatter, so the old shape carries values that are now read from two places.`; fix ``Offer `document` to regenerate the sidecar. It reads the existing DESIGN.md, so no interview is needed.``). DESIGN.md mtime > sidecar mtime -> `design-sidecar-stale` (mention).
--4. `checkConfig({projectRoot, repoRoot})`: for each root and `config.json`, `config.local.json` (must parse to a non-array object): unknown top-level keys outside `hook, detector, updateCheck, stalenessCheck, projectRoots, buildPath, $schema, version` -> `config-unknown-keys` (mention); `buildPath` present and not `comp|code` -> `config-invalid-build-path` (mention); `detector` object keys outside `ignoreRules, ignoreFiles, ignoreValues, designSystem, extensions` -> `config-unknown-detector-keys` (mention). Path = rel to projectRoot.
-+4. `checkConfig({projectRoot, repoRoot})`: for each root and `config.json`, `config.local.json` (must parse to a non-array object): unknown top-level keys outside `hook, detector, updateCheck, stalenessCheck, projectRoots, buildPath, webRoot, $schema, version` -> `config-unknown-keys` (mention); `buildPath` present and not `comp|code` -> `config-invalid-build-path` (mention); `detector` object keys outside `ignoreRules, ignoreFiles, ignoreValues, designSystem, extensions` -> `config-unknown-detector-keys` (mention). Path = rel to projectRoot.
+-4. `checkConfig({projectRoot, repoRoot})`: for each root and `config.json`, `config.local.json` (must parse to a non-array object): unknown top-level keys outside `hook, detector, updateCheck, stalenessCheck, projectRoots, buildPath, fingerprintScope, browser, telemetry, reports, $schema, version` -> `config-unknown-keys` (mention); `buildPath` present and not `comp|code` -> `config-invalid-build-path` (mention); `detector` object keys outside `ignoreRules, ignoreFiles, ignoreValues, designSystem, extensions` -> `config-unknown-detector-keys` (mention). Path = rel to projectRoot.
++4. `checkConfig({projectRoot, repoRoot})`: for each root and `config.json`, `config.local.json` (must parse to a non-array object): unknown top-level keys outside `hook, detector, updateCheck, stalenessCheck, projectRoots, buildPath, fingerprintScope, browser, telemetry, reports, webRoot, $schema, version` -> `config-unknown-keys` (mention); `buildPath` present and not `comp|code` -> `config-invalid-build-path` (mention); `detector` object keys outside `ignoreRules, ignoreFiles, ignoreValues, designSystem, extensions` -> `config-unknown-detector-keys` (mention). Path = rel to projectRoot.
  5. `checkBuildPathUnset`: needs projectRoot and product; any `buildPath` key in any of the four configs -> []; else if `.impeccable/surfaces` or `.impeccable/mocks/decision` exists under projectRoot -> `config-build-path-unset` (mention, path `.impeccable/config.json`).
  6. `checkSurfaceBriefs({candidates, projectRoot})`: briefs whose primaryTarget is a non-URL, non-`route:` string that does not exist under projectRoot -> one `surface-brief-orphaned` (mention, path = joined brief paths, summary `<n> persisted surface brief(s) name a primary target that no longer exists: <path> → <target>; ...`).
  7. When `extras.projectRootPatterns` given (only monorepo root, no target, patterns declared): `checkProjectRoots` -> `config-project-roots-match-nothing` (mention) if any positive pattern and zero candidates.
+diff --git a/tests/oracle/golden/doctor-config-local-and-shared.json b/tests/oracle/golden/doctor-config-local-and-shared.json
+index ae2d60b721859158d6bdfbf5d7be3c66a0ae6007..ebdf5832c9bfecd31333393cc871e561e35f270d 100644
+GIT binary patch
+delta 20
+bcmeBTpUS==k&(STH7O`RzhrYPqb?HwMwSL?
 
-base-commit: cfbddd632568e4d04a591ed7d5aec543c71cc32e
+delta 12
+TcmbQr-o?Hlk#Tblqb3so8mj|~
+
+diff --git a/tests/oracle/golden/doctor-legacy-fix-json.json b/tests/oracle/golden/doctor-legacy-fix-json.json
+index b760f483c5fa8c004f1f36b8efee2ff9c77f3439..82029be578d0a438c70e86c39a0d27156b1e74fd 100644
+GIT binary patch
+delta 20
+bcmZ4IxzlrlB_DfvYEn>se#vH2zDh9wQ^yBi
+
+delta 12
+Tcmdn#xz2NgCEsQjzEUv&B2)x{
+
+diff --git a/tests/oracle/golden/doctor-legacy-fix-no-overwrite.json b/tests/oracle/golden/doctor-legacy-fix-no-overwrite.json
+index 21a45d37460382470c31444da8a115ee72f6e1be..f2561f483439273611a450d04a16be868f1b5fcb 100644
+GIT binary patch
+delta 20
+bcmZ3cwoz?^Ivaa=YEn>se#vHKHfCM`O4tTg
+
+delta 12
+Tcmdm}woGk<I@@L=w*Nc;9^?df
+
+diff --git a/tests/oracle/golden/doctor-legacy-fix-twice.json b/tests/oracle/golden/doctor-legacy-fix-twice.json
+index ae520c99b26df30473dfe12db31bd61d8368cfd2..390d4d92b5d515e25b6f9ebbe898a9091b192e55 100644
+GIT binary patch
+delta 61
+ycmaFZ%-GbzxM4O2dwFV7P=0>N<T-|tn>TR05keD?X5V~9=?WiAbn_fTR{;R+>KD5J
+
+delta 33
+pcmZo_VSL!kxM4QO=1tND?3=IgU*z7rNt#7$@+N7~&DRWd1OVx74DbK|
+
+diff --git a/tests/oracle/golden/doctor-legacy-fix.json b/tests/oracle/golden/doctor-legacy-fix.json
+index e9788a8ce7fa3bcdd15347cb761c95b8b9249b6a..0f0f8423fe199f102cf442c9da3c0fa4311f91c8 100644
+GIT binary patch
+delta 20
+bcmeya)1<qhg@e63H7O`RzhrX*$9G-;SGWi_
+
+delta 12
+TcmZqD{jRg2g=2F+$7fyuBv%Dl
+
+diff --git a/tests/oracle/golden/doctor-legacy-json.json b/tests/oracle/golden/doctor-legacy-json.json
+index b1c9d63a6470a1ee2a13e391c6b994a65bca6204..d5d20e9875cf713e7e84f4b8727108d896ca9e6b 100644
+GIT binary patch
+delta 20
+bcmca%^VnvCB_DfvYEn>se#vH2K4k#_SA7RP
+
+delta 12
+TcmaECbHiqXCEsQjK6wEEBsv6N
+
+diff --git a/tests/oracle/golden/doctor-order-boot-and-deep.json b/tests/oracle/golden/doctor-order-boot-and-deep.json
+index a08d659be388f7205e2aa5b87b990e27673428f6..74a7a09ad0427283ed25521c3326f2480f14dd00 100644
+GIT binary patch
+delta 19
+acmdlYv0q|?EjN34YEn>se#vA@?%x1L*9TVs
+
+delta 11
+Scmdllu|;BoE%#&(?(YB^>I8WJ
+
+
+base-commit: a298c522abcf1b4640b05982050d46b808d155df
 -- 
 2.56.1
 

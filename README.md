@@ -24,30 +24,17 @@ become undeclared dependencies, and the capture fails.
 
 The patch adds a `webRoot` setting to `.impeccable/config.json`, for example
 `site/dist`. Captures then resolve root-absolute URLs under the built site, as
-`detect` already does.
+`detect` already does. The doctor knows the key, and the oracle goldens that
+list the known keys include it.
 
-### local() fonts
+### Patches upstream took
 
-Upstream issue: https://github.com/pbakaus/impeccable/issues/1937
+Upstream 4.13.17 fixed the other two patches, so they were dropped:
 
-The font check of the component capture fails a face whose every source is
-`local()` when the named font is not installed. Astro's fallback faces name
-`local("Times New Roman")`. On a host without that font, every built page
-then has one or two faces with status `error`.
-
-The patch ignores faces whose sources are all `local()`. It counts only faces
-that load a URL. A face whose `@font-face` rule cannot be found stays strict.
-
-### fingerprintScope in the doctor
-
-Upstream issue: https://github.com/pbakaus/impeccable/issues/1936
-
-The engine reads `fingerprintScope`, the scope of the responsive fingerprint.
-Its error message tells the agent to set it. The doctor still reports it as an
-unknown key.
-
-The patch adds `fingerprintScope` and `webRoot` to the doctor's known keys. It
-also updates the oracle goldens that list them.
+- The font check ignores `@font-face` rules whose sources are all `local()`
+  (issue https://github.com/pbakaus/impeccable/issues/1937, fixed by #2156).
+- The doctor knows `fingerprintScope`
+  (issue https://github.com/pbakaus/impeccable/issues/1936, fixed by #2160).
 
 ## Releases
 
