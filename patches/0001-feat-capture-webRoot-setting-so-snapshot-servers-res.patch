@@ -1,4 +1,4 @@
-From c4e7322315d6b1dd1f215aa4da2e2c1b40321b8d Mon Sep 17 00:00:00 2001
+From 1bb1cd43fc191759b6331602cd04ab97eafc79ed Mon Sep 17 00:00:00 2001
 From: Syl <syl@sperg.net>
 Date: Mon, 2 Nov 2026 21:42:05 -0500
 Subject: [PATCH] feat(capture): webRoot setting so snapshot servers resolve
@@ -38,13 +38,13 @@ Upstream-issue: https://github.com/pbakaus/impeccable/issues/1938
  crates/cli/tests/entry_capture.rs             |  62 +++++++-
  crates/context/src/staleness.rs               |   3 +-
  docs/CLI-CONTRACT.md                          |   3 +-
- .../doctor-config-local-and-shared.json       | Bin 906 -> 917 bytes
- .../oracle/golden/doctor-legacy-fix-json.json | Bin 9390 -> 9401 bytes
- .../doctor-legacy-fix-no-overwrite.json       | Bin 4902 -> 4913 bytes
- .../golden/doctor-legacy-fix-twice.json       | Bin 16865 -> 16898 bytes
- tests/oracle/golden/doctor-legacy-fix.json    | Bin 5751 -> 5762 bytes
- tests/oracle/golden/doctor-legacy-json.json   | Bin 7768 -> 7779 bytes
- .../golden/doctor-order-boot-and-deep.json    | Bin 3124 -> 3135 bytes
+ .../doctor-config-local-and-shared.json       | Bin 921 -> 932 bytes
+ .../oracle/golden/doctor-legacy-fix-json.json | Bin 9405 -> 9416 bytes
+ .../doctor-legacy-fix-no-overwrite.json       | Bin 4917 -> 4928 bytes
+ .../golden/doctor-legacy-fix-twice.json       | Bin 16910 -> 16943 bytes
+ tests/oracle/golden/doctor-legacy-fix.json    | Bin 5766 -> 5777 bytes
+ tests/oracle/golden/doctor-legacy-json.json   | Bin 7783 -> 7794 bytes
+ .../golden/doctor-order-boot-and-deep.json    | Bin 3139 -> 3150 bytes
  20 files changed, 519 insertions(+), 44 deletions(-)
 
 diff --git a/crates/browser/src/html_snapshot.rs b/crates/browser/src/html_snapshot.rs
@@ -711,10 +711,10 @@ index a2126d52b17512dda84e8418726882252b94cb1b..41ed69d812321bf4e1385ff97a51945c
  }
  
 diff --git a/crates/cli/src/router.rs b/crates/cli/src/router.rs
-index 8578aed131c6a5c8ff77da9c227bb40024064eed..ba5ba31cf906bd27cb728b1c26da2436314bba8a 100644
+index f90d01152c551fa07cd3658336cb5946ab79f3d3..b3e6c92ded00818b5e0bbb17749601832c629b15 100644
 --- a/crates/cli/src/router.rs
 +++ b/crates/cli/src/router.rs
-@@ -475,11 +475,10 @@ fn run_inner(args: &[String], io: &mut Io, pack: InstalledPack) -> i32 {
+@@ -543,11 +543,10 @@ fn run_inner(args: &[String], io: &mut Io, pack: InstalledPack) -> i32 {
          "telemetry" => impeccable_context::run_telemetry(rest, io),
          "generate-image" => impeccable_context::run_generate_image(rest, io),
          "serve-question" => impeccable_context::run_serve_question(rest, io),
@@ -1010,19 +1010,19 @@ index ffc45f376447865a3f119e98f2745eed54bc29ba..dd8080f29d83293bff129f607c8979e9
      if impeccable_browser::discovery::find_browser(&std::env::vars().collect()).is_err() {
          eprintln!("skip: browser unavailable");
 diff --git a/crates/context/src/staleness.rs b/crates/context/src/staleness.rs
-index c537862ef064f92dd0de71d05337fa5d5bda74e2..33097d2352f9f3c9a8636d58d898e95177847d13 100644
+index 0741c74cfc327616c579ffcc0b45c64ef4ec11c1..6a262faa9679d0cb2c8555a6fe6414725a6ba0d6 100644
 --- a/crates/context/src/staleness.rs
 +++ b/crates/context/src/staleness.rs
 @@ -35,7 +35,7 @@ pub fn finding(id: &str, artifact: &str, path: Option<String>, severity: &'stati
      Finding { id: id.to_string(), artifact: artifact.to_string(), path, severity, summary, fix }
  }
  
--const KNOWN_CONFIG_KEYS: [&str; 12] = [
-+const KNOWN_CONFIG_KEYS: [&str; 13] = [
+-const KNOWN_CONFIG_KEYS: [&str; 13] = [
++const KNOWN_CONFIG_KEYS: [&str; 14] = [
      "hook",
      "detector",
      "updateCheck",
-@@ -46,6 +46,7 @@ const KNOWN_CONFIG_KEYS: [&str; 12] = [
+@@ -47,6 +47,7 @@ const KNOWN_CONFIG_KEYS: [&str; 13] = [
      "browser",
      "telemetry",
      "reports",
@@ -1031,10 +1031,10 @@ index c537862ef064f92dd0de71d05337fa5d5bda74e2..33097d2352f9f3c9a8636d58d898e951
      "version",
  ];
 diff --git a/docs/CLI-CONTRACT.md b/docs/CLI-CONTRACT.md
-index 20e08f724ea9b84a4de252654001218d6a0161c0..2f391907070189b1206db4ce701b0dac6662d55b 100644
+index 2daec0e4634340fe22e8d7be1d74de435b2b2bdc..0ed6bd59d02b12a7dc1c042ba6c18c710836c3d5 100644
 --- a/docs/CLI-CONTRACT.md
 +++ b/docs/CLI-CONTRACT.md
-@@ -445,6 +445,7 @@ A before/after comparison of a page's wiring, the markup a redesign can drop wit
+@@ -453,6 +453,7 @@ A before/after comparison of a page's wiring, the markup a redesign can drop wit
                    "designSystem": { "enabled": true }, "advisoryRules": "include"|"exclude" },
      "hook": { "consent": "accepted"|"declined", ... }, "updateCheck": true }
    ```
@@ -1042,80 +1042,80 @@ index 20e08f724ea9b84a4de252654001218d6a0161c0..2f391907070189b1206db4ce701b0dac
  - `readDetectionConfig(root)`: start `{ignoreRules:[],ignoreFiles:[],ignoreValues:[],designSystem:{enabled:true},extensions:[]}`; for shared then local: apply legacy `raw.hook.*` section then `raw.detector.*`. Arrays are unioned (`uniqueStrings`, String-coerced); ignoreValues merged by key `rule\0value\0sortedFiles.join('\x1f')` (later wins); `designSystem.enabled` false only when literally `false`; `advisoryRules` copied only if `'include'|'exclude'`; `extensions` merges normalized `detector.extensions` entries by ext, later source wins (string → engine `html`; `{ext, engine}` → `text` only when engine is literally `"text"`). Invalid/non-array `extensions` skipped. Invalid JSON / non-object files are ignored silently. **No validation errors are ever raised by the CLI**; the only validation of ignore lists lives in `skill/scripts/lib/staleness-deep.mjs checkDetectorIgnores` (doctor): unknown `ignoreRules` ids vs live `ANTIPATTERNS` → finding `detector-ignore-rules-unknown` (severity `mention`); non-glob `ignoreFiles` entries that don't exist → `detector-ignore-files-missing`.
  - `normalizeIgnoreValue(v)`: trim, strip one leading/trailing quote, `+`→space, collapse whitespace, lowercase. Rules lowercased/trimmed.
  - `normalizeIgnoreValueEntries`: keeps `{rule, value, [files], [createdAt], [reason]}` in **that key order**; `file` (string) and `files` merged, trimmed, deduped.
-@@ -933,7 +934,7 @@ Tier 1 `collectBootFindings(ctx, extras)` order:
+@@ -948,7 +949,7 @@ Tier 1 `collectBootFindings(ctx, extras)` order:
  1. `checkProduct(product, productPath||'PRODUCT.md')`: for each deprecated heading present (`/^##\s+Register\s*$/im`): `product-deprecated-register` (mention, artifact `PRODUCT.md`, summary ``PRODUCT.md still carries a `## Register` section. <reason>``, fix ``Treat `## Register` as absent for every decision this session. Offer to delete the section; do not let its value influence the work either way.``). Then unstamped AND none of the V4 sections -> `product-schema-legacy` (route, summary `PRODUCT.md has no schema stamp and none of the sections the current record adds (Positioning, Operating Context, Evidence on Hand, Product Principles), so it predates this version of the product record.`, fix ``Offer `init`, which preserves confirmed answers and fills the gaps by interview. Do not rewrite the file from inference.``); stamped < 1 -> `product-schema-outdated` (route).
  2. Only when product exists: `checkNativePlatformEvidence({projectRoot, platform, product, productPath})`: skip if platform is non-null and not `'web'`. Evidence: files `pubspec.yaml`(adaptive, "a Flutter pubspec.yaml"), `ios/Podfile`(ios), `android/build.gradle`(android), `android/build.gradle.kts`(android), `ios/Runner.xcodeproj`(ios); package.json deps/devDeps `react-native`, `expo`, `@react-native/metro-config` (all adaptive). Suggested = `adaptive` if >1 platform or any adaptive, else the one. `platform-native-evidence` (mention, path productPath): summary `<PRODUCT.md declares \`## Platform: web\` | PRODUCT.md has no \`## Platform\` section, so the project resolves to web | no PRODUCT.md declares a platform, so the project resolves to web>, but the project carries <reasons joined ' and '>. Web guidance is being applied to a native codebase, and the iOS and Android references never load.`; fix ``Ask the user whether `## Platform` should be `<suggested>`. If it should, write the value and load the matching native reference before designing.``
- 3. `checkDesignSidecar({designPath(abs), sidecarCandidates, projectRoot})`: first existing candidate. Not canonical -> `design-sidecar-legacy-path` (auto, path rel present, summary `The design sidecar sits at <rel>, a location kept only for backward compatibility.`, fix `Move it to <rel canonical> the next time the sidecar is written. No user decision is needed.`). Parsed JSON with schemaVersion null or < 2 -> `design-sidecar-schema-outdated` (route; summary `<rel> is schemaVersion <unset|n>; the current sidecar is 2. Token primitives moved to the DESIGN.md frontmatter, so the old shape carries values that are now read from two places.`; fix ``Offer `document` to regenerate the sidecar. It reads the existing DESIGN.md, so no interview is needed.``). DESIGN.md mtime > sidecar mtime -> `design-sidecar-stale` (mention).
--4. `checkConfig({projectRoot, repoRoot})`: for each root and `config.json`, `config.local.json` (must parse to a non-array object): unknown top-level keys outside `hook, detector, updateCheck, stalenessCheck, projectRoots, buildPath, fingerprintScope, browser, telemetry, reports, $schema, version` -> `config-unknown-keys` (mention); `buildPath` present and not `comp|code` -> `config-invalid-build-path` (mention); `detector` object keys outside `ignoreRules, ignoreFiles, ignoreValues, designSystem, extensions` -> `config-unknown-detector-keys` (mention). Path = rel to projectRoot.
-+4. `checkConfig({projectRoot, repoRoot})`: for each root and `config.json`, `config.local.json` (must parse to a non-array object): unknown top-level keys outside `hook, detector, updateCheck, stalenessCheck, projectRoots, buildPath, fingerprintScope, browser, telemetry, reports, webRoot, $schema, version` -> `config-unknown-keys` (mention); `buildPath` present and not `comp|code` -> `config-invalid-build-path` (mention); `detector` object keys outside `ignoreRules, ignoreFiles, ignoreValues, designSystem, extensions` -> `config-unknown-detector-keys` (mention). Path = rel to projectRoot.
+ 3. `checkDesignSidecar({designPath(abs), designSource, sidecarCandidates, projectRoot})`: first existing candidate. Not canonical -> `design-sidecar-legacy-path` (auto, path rel present, summary `The design sidecar sits at <rel>, a location kept only for backward compatibility.`, fix `Move it to <rel canonical> the next time the sidecar is written. No user decision is needed.`). Parsed JSON with schemaVersion null or < 2 -> `design-sidecar-schema-outdated` (route; summary `<rel> is schemaVersion <unset|n>; the current sidecar is 2. Token primitives moved to the DESIGN.md frontmatter, so the old shape carries values that are now read from two places.`; fix ``Offer `document` to regenerate the sidecar. It reads the existing DESIGN.md, so no interview is needed.``). Supported `designMdFingerprint` mismatch -> `design-sidecar-stale` (mention); missing or unsupported fingerprint -> legacy `DESIGN.md` mtime > sidecar mtime check in both boot and doctor. Fingerprints take precedence over timestamps; see `design-sidecar stamp` below.
+-4. `checkConfig({projectRoot, repoRoot})`: for each root and `config.json`, `config.local.json` (must parse to a non-array object): unknown top-level keys outside `hook, detector, updateCheck, stalenessCheck, projectRoots, buildPath, fingerprintScope, polishAlign, browser, telemetry, reports, $schema, version` -> `config-unknown-keys` (mention); `buildPath` present and not `comp|code` -> `config-invalid-build-path` (mention); `detector` object keys outside `ignoreRules, ignoreFiles, ignoreValues, designSystem, extensions` -> `config-unknown-detector-keys` (mention). Path = rel to projectRoot.
++4. `checkConfig({projectRoot, repoRoot})`: for each root and `config.json`, `config.local.json` (must parse to a non-array object): unknown top-level keys outside `hook, detector, updateCheck, stalenessCheck, projectRoots, buildPath, fingerprintScope, polishAlign, browser, telemetry, reports, webRoot, $schema, version` -> `config-unknown-keys` (mention); `buildPath` present and not `comp|code` -> `config-invalid-build-path` (mention); `detector` object keys outside `ignoreRules, ignoreFiles, ignoreValues, designSystem, extensions` -> `config-unknown-detector-keys` (mention). Path = rel to projectRoot.
  5. `checkBuildPathUnset`: needs projectRoot and product; any `buildPath` key in any of the four configs -> []; else if `.impeccable/surfaces` or `.impeccable/mocks/decision` exists under projectRoot -> `config-build-path-unset` (mention, path `.impeccable/config.json`).
  6. `checkSurfaceBriefs({candidates, projectRoot})`: briefs whose primaryTarget is a non-URL, non-`route:` string that does not exist under projectRoot -> one `surface-brief-orphaned` (mention, path = joined brief paths, summary `<n> persisted surface brief(s) name a primary target that no longer exists: <path> → <target>; ...`).
  7. When `extras.projectRootPatterns` given (only monorepo root, no target, patterns declared): `checkProjectRoots` -> `config-project-roots-match-nothing` (mention) if any positive pattern and zero candidates.
 diff --git a/tests/oracle/golden/doctor-config-local-and-shared.json b/tests/oracle/golden/doctor-config-local-and-shared.json
-index ae2d60b721859158d6bdfbf5d7be3c66a0ae6007..ebdf5832c9bfecd31333393cc871e561e35f270d 100644
+index e3a20bede4b1b30d0363e77c21d6df8357ccc157..4d38e86b6175ddd651f5f5a844c16b0e3b4692eb 100644
 GIT binary patch
 delta 20
-bcmeBTpUS==k&(STH7O`RzhrYPqb?HwMwSL?
+bcmbQqzJz^40V8{PYEn>se#zz>MqMTVN$m!u
 
 delta 12
-TcmbQr-o?Hlk#Tblqb3so8mj|~
+TcmZ3&K9hYz0psRsMolIF9GU~i
 
 diff --git a/tests/oracle/golden/doctor-legacy-fix-json.json b/tests/oracle/golden/doctor-legacy-fix-json.json
-index b760f483c5fa8c004f1f36b8efee2ff9c77f3439..82029be578d0a438c70e86c39a0d27156b1e74fd 100644
+index 9c265d490ace77dd3cb7582573765bcc1d844174..b72ff1a4eeb0385497d88565feecc0426bffd206 100644
 GIT binary patch
 delta 20
-bcmZ4IxzlrlB_DfvYEn>se#vH2zDh9wQ^yBi
+bcmdn%dBSsp2OoQRYEn>se#vGRzDh9wR~`qO
 
 delta 12
-Tcmdn#xz2NgCEsQjzEUv&B2)x{
+TcmX@%xz}@p2jAvkzEUv&Btrzf
 
 diff --git a/tests/oracle/golden/doctor-legacy-fix-no-overwrite.json b/tests/oracle/golden/doctor-legacy-fix-no-overwrite.json
-index 21a45d37460382470c31444da8a115ee72f6e1be..f2561f483439273611a450d04a16be868f1b5fcb 100644
+index 3dd8f57ac8852f816b6c7b51c43c9baca5f8fd16..5f2370da30a5b9c77b5de4066ecafb4ba8880d95 100644
 GIT binary patch
 delta 20
-bcmZ3cwoz?^Ivaa=YEn>se#vHKHfCM`O4tTg
+bcmdn0c0g@|85?_fYEn>se#vGdHfCM`PA>+M
 
 delta 12
-Tcmdm}woGk<I@@L=w*Nc;9^?df
+TcmX@0wpDF|8QW$@w*Nc;Akzf1
 
 diff --git a/tests/oracle/golden/doctor-legacy-fix-twice.json b/tests/oracle/golden/doctor-legacy-fix-twice.json
-index ae520c99b26df30473dfe12db31bd61d8368cfd2..390d4d92b5d515e25b6f9ebbe898a9091b192e55 100644
+index 38fdfd364b05935390b1f7f105e09271bfdd5755..abe2fe49eb851c4f40883ac6d641f1b20c81393c 100644
 GIT binary patch
-delta 61
-ycmaFZ%-GbzxM4O2dwFV7P=0>N<T-|tn>TR05keD?X5V~9=?WiAbn_fTR{;R+>KD5J
+delta 48
+pcmeBcVO-zBxM39sdwFV7P=0>N=4Bir!f?(uX>l<)=cJ*l006a85ugA7
 
-delta 33
-pcmZo_VSL!kxM4QO=1tND?3=IgU*z7rNt#7$@+N7~&DRWd1OVx74DbK|
+delta 32
+ocmZ4A!r0fsxM3B?=B*q8!kf2p7_e_re#|#{D~IT2W+NQ|0L()RGXMYp
 
 diff --git a/tests/oracle/golden/doctor-legacy-fix.json b/tests/oracle/golden/doctor-legacy-fix.json
-index e9788a8ce7fa3bcdd15347cb761c95b8b9249b6a..0f0f8423fe199f102cf442c9da3c0fa4311f91c8 100644
+index 703eb988cce3f618f0c87335df7fc6a4b02a7453..15bbb5f2b113b8694586074ea63b2c6364263da8 100644
 GIT binary patch
 delta 20
-bcmeya)1<qhg@e63H7O`RzhrX*$9G-;SGWi_
+bcmZqEov6EEG6#EkYEn>se#z#3j_<qxQ6dNQ
 
 delta 12
-TcmZqD{jRg2g=2F+$7fyuBv%Dl
+TcmbQJ+oro=GRNk59G`gsAx{Ms
 
 diff --git a/tests/oracle/golden/doctor-legacy-json.json b/tests/oracle/golden/doctor-legacy-json.json
-index b1c9d63a6470a1ee2a13e391c6b994a65bca6204..d5d20e9875cf713e7e84f4b8727108d896ca9e6b 100644
+index cb35018cd805974e045bacfed31f549372a53ce5..7a97065268df9c1e512be8d50f5502686511e36f 100644
 GIT binary patch
 delta 20
-bcmca%^VnvCB_DfvYEn>se#vH2K4k#_SA7RP
+bcmaEE^T}p|2OoQRYEn>se#vGRK4k#_TGR)5
 
 delta 12
-TcmaECbHiqXCEsQjK6wEEBsv6N
+Tcmexl^W0{G2jAvkK6wEECMg7)
 
 diff --git a/tests/oracle/golden/doctor-order-boot-and-deep.json b/tests/oracle/golden/doctor-order-boot-and-deep.json
-index a08d659be388f7205e2aa5b87b990e27673428f6..74a7a09ad0427283ed25521c3326f2480f14dd00 100644
+index 2e870cfcc46f396f914c04352bd264bcf9a7f73e..75a50f841e29169aeb936f486bfa37bf4e2f390d 100644
 GIT binary patch
 delta 19
-acmdlYv0q|?EjN34YEn>se#vA@?%x1L*9TVs
+acmX>saZX}`4>x;xYEn>se#vAH?%x1O@&}Uu
 
 delta 11
-Scmdllu|;BoE%#&(?(YB^>I8WJ
+ScmX>naadx55BKD7?(YB`odmT2
 
 
-base-commit: a298c522abcf1b4640b05982050d46b808d155df
+base-commit: d2467a4db581015a38ace64c73ed188ce4e1fd00
 -- 
 2.56.1
 
